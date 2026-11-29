@@ -1180,10 +1180,16 @@ peql_txn_accum_reset(void)
 	peql_txn_accum.statement_count = 0;
 	peql_txn_accum.active = false;
 
+	/*
+	 * Free the text buffer rather than just resetting it, so a large
+	 * transaction does not pin its buffer for the rest of the session.  It
+	 * is allocated again in TopMemoryContext on the next append.
+	 */
 	if (peql_txn_accum.query_texts.data)
-		resetStringInfo(&peql_txn_accum.query_texts);
-	else
-		initStringInfo(&peql_txn_accum.query_texts);
+		pfree(peql_txn_accum.query_texts.data);
+	peql_txn_accum.query_texts.data = NULL;
+	peql_txn_accum.query_texts.len = 0;
+	peql_txn_accum.query_texts.maxlen = 0;
 }
 
 static void
@@ -1234,7 +1240,8 @@ peql_write_txn_log_entry(void)
 						 (int64) stamp_time -
 						 lround(peql_txn_accum.total_duration_ms / 1000.0));
 
-		appendStringInfoString(&buf, peql_txn_accum.query_texts.data);
+		if (peql_txn_accum.query_texts.data)
+			appendStringInfoString(&buf, peql_txn_accum.query_texts.data);
 		if (buf.len > 0 && buf.data[buf.len - 1] != '\n')
 			appendStringInfoChar(&buf, '\n');
 
@@ -1565,6 +1572,16 @@ peql_ExecutorEnd(QueryDesc *queryDesc)
 
 			if (queryDesc->sourceText)
 			{
+				/*
+				 * The accumulator lives across statements until COMMIT or
+				 * ABORT, so it must not be allocated in the per-statement
+				 * context that is current here (PortalContext or
+				 * MessageContext), which is freed before the next one.
+				 */
+				MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+
+				if (peql_txn_accum.query_texts.data == NULL)
+					initStringInfo(&peql_txn_accum.query_texts);
 				if (peql_txn_accum.query_texts.len > 0)
 					appendStringInfoString(&peql_txn_accum.query_texts, "\n");
 				appendStringInfoString(&peql_txn_accum.query_texts,
@@ -1572,6 +1589,7 @@ peql_ExecutorEnd(QueryDesc *queryDesc)
 				if (peql_txn_accum.query_texts.len > 0 &&
 					peql_txn_accum.query_texts.data[peql_txn_accum.query_texts.len - 1] != ';')
 					appendStringInfoChar(&peql_txn_accum.query_texts, ';');
+				MemoryContextSwitchTo(oldcxt);
 			}
 		}
 		else if (msec >= peql_log_min_duration)
