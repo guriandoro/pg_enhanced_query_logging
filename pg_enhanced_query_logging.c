@@ -1374,7 +1374,7 @@ peql_planner(Query *parse, const char *query_string,
  * ──────────────────────────────────────────────────────────────────────────
  * ExecutorStart hook
  *
- * If the extension is active, enable full instrumentation on this query
+ * If the extension is active, enable the instrumentation this query needs
  * so we can collect timing, buffer, and WAL metrics when it finishes.
  * ──────────────────────────────────────────────────────────────────────────
  */
@@ -1384,18 +1384,27 @@ peql_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	/*
 	 * Enable per-node instrumentation before the executor builds the plan
 	 * state tree.  ExecInitNode reads instrument_options to decide whether
-	 * to attach Instrumentation structs to each node; we need those for
-	 * Rows_examined, sort-spill detection, and other plan-tree metrics.
+	 * to attach Instrumentation structs to each node.  This applies to
+	 * every query, logged or not, so request only what the log entry
+	 * reads: per-node timing costs two clock reads per tuple per node.
 	 *
-	 * At full verbosity we request INSTRUMENT_ALL (timing + buffers); at
-	 * lower levels INSTRUMENT_TIMER suffices for the top-level totaltime.
+	 * The overall duration comes from queryDesc->totaltime, allocated
+	 * below, not from per-node instrumentation.  The plan walker (full
+	 * verbosity only) needs per-node row counts for Rows_examined and
+	 * buffer counts for Table_io.  Per-node timing and WAL counters are
+	 * only shown by the EXPLAIN ANALYZE output of peql.log_query_plan.
 	 */
 	if (peql_active())
 	{
-		if (peql_log_verbosity >= PEQL_LOG_VERBOSITY_FULL)
-			queryDesc->instrument_options |= INSTRUMENT_ALL;
-		else
-			queryDesc->instrument_options |= INSTRUMENT_TIMER;
+		if (peql_log_query_plan)
+		{
+			if (peql_log_verbosity >= PEQL_LOG_VERBOSITY_FULL)
+				queryDesc->instrument_options |= INSTRUMENT_ALL;
+			else
+				queryDesc->instrument_options |= INSTRUMENT_TIMER;
+		}
+		else if (peql_log_verbosity >= PEQL_LOG_VERBOSITY_FULL)
+			queryDesc->instrument_options |= INSTRUMENT_ROWS | INSTRUMENT_BUFFERS;
 	}
 
 	/* Chain to any previously-installed hook, or the standard function. */
