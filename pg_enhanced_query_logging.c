@@ -23,6 +23,7 @@
  */
 #include "postgres.h"
 
+#include "access/parallel.h"
 #include "access/xact.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -315,10 +316,15 @@ static int planner_nesting_level = 0;
  * Convenience macro: the extension is "active" when it is enabled, the
  * duration threshold is set (>= 0), and we are either at the top-level
  * statement or nested-statement logging is on.
+ *
+ * Parallel workers run the executor hooks too, with the leader's GUCs and
+ * nesting_level 0.  They must stay inactive: the leader logs the query
+ * once, and core already folds the workers' node instrumentation and
+ * buffer usage into the leader's counters.
  */
 #define peql_active() \
 	(peql_enabled && peql_log_min_duration >= 0 && \
-	 (nesting_level == 0 || peql_log_nested))
+	 (nesting_level == 0 || peql_log_nested) && !IsParallelWorker())
 
 /* Saved previous hook values so we can chain properly. */
 static post_parse_analyze_hook_type prev_post_parse_analyze = NULL;
@@ -1258,7 +1264,7 @@ peql_write_txn_log_entry(void)
 static void
 peql_xact_callback(XactEvent event, void *arg)
 {
-	if (!peql_txn_accum.active)
+	if (!peql_txn_accum.active || IsParallelWorker())
 		return;
 
 	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT)
@@ -1626,7 +1632,7 @@ peql_ProcessUtility(PlannedStmt *pstmt,
 	is_execute = IsA(pstmt->utilityStmt, ExecuteStmt);
 
 	do_log = peql_log_utility && peql_enabled && peql_log_min_duration >= 0 &&
-		(nesting_level == 0 || peql_log_nested);
+		(nesting_level == 0 || peql_log_nested) && !IsParallelWorker();
 
 	if (do_log)
 		INSTR_TIME_SET_CURRENT(start);
