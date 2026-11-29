@@ -455,8 +455,8 @@ peql_rate_limit_type_assign(int newval, void *extra)
  * ──────────────────────────────────────────────────────────────────────────
  * Module load callback
  *
- * Registers all GUC variables and installs executor hooks.  Called once
- * when the module is loaded via shared_preload_libraries (or LOAD).
+ * Registers all GUC variables and installs executor hooks.  The hooks are
+ * only installed when the module is loaded via shared_preload_libraries.
  * ──────────────────────────────────────────────────────────────────────────
  */
 void
@@ -740,6 +740,15 @@ _PG_init(void)
 
 	/* Reserve the "peql" GUC prefix so no other extension can claim it. */
 	MarkGUCPrefixReserved("peql");
+
+	/*
+	 * Without shared_preload_libraries (CREATE EXTENSION, LOAD,
+	 * session_preload_libraries) the shared memory hooks never run, so
+	 * peql_shared stays NULL.  Define the GUCs so their settings are
+	 * accepted, but install no hooks; the SQL functions report an error.
+	 */
+	if (!process_shared_preload_libraries_in_progress)
+		return;
 
 	/* ---- Install shared memory hooks (for adaptive rate limiting) ---- */
 	prev_shmem_request_hook = shmem_request_hook;
@@ -2673,6 +2682,19 @@ peql_write_utility_log_entry(const char *queryString, double duration_ms,
  */
 
 /*
+ * Error out if the module was not loaded via shared_preload_libraries, in
+ * which case the shared memory counters do not exist.
+ */
+static void
+peql_check_loaded(void)
+{
+	if (peql_shared == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pg_enhanced_query_logging must be loaded via \"shared_preload_libraries\"")));
+}
+
+/*
  * pg_enhanced_query_logging_reset()
  *
  * Rotates the slow query log file by renaming it to .old, so concurrent
@@ -2684,6 +2706,8 @@ pg_enhanced_query_logging_reset(PG_FUNCTION_ARGS)
 {
 	char	logpath[MAXPGPATH];
 	char	oldpath[MAXPGPATH];
+
+	peql_check_loaded();
 
 	if (!superuser())
 		ereport(ERROR,
@@ -2737,6 +2761,8 @@ pg_enhanced_query_logging_stats(PG_FUNCTION_ARGS)
 	TupleDesc	tupdesc;
 	Datum		values[5];
 	bool		nulls[5] = {false, false, false, false, false};
+
+	peql_check_loaded();
 
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		ereport(ERROR,
