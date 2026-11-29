@@ -16,7 +16,7 @@ The extension installs hooks in `_PG_init()`, chaining with any previously insta
      │                    │                          │                                       │
 ┌────▼─────────────┐ ┌───▼──────────┐   ┌───────────▼────────────┐              ┌───────────▼───────────┐
 │ post_parse_       │ │ planner_hook │   │  ExecutorStart_hook    │              │  ProcessUtility_hook  │
-│ analyze_hook      │ │ measure plan │   │  enable INSTRUMENT_ALL │              │  time DDL statements  │
+│ analyze_hook      │ │ measure plan │   │  set instrumentation   │              │  time DDL statements  │
 │ capture query_id  │ │ time         │   └────────────┬───────────┘              └───────────────────────┘
 └──────────────────┘ └──────────────┘                 │
                                          ┌────────────▼──────────┐
