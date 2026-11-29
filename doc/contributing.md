@@ -17,5 +17,5 @@ Contributions are welcome. Here's how to get started:
 
 - Follow [PostgreSQL coding conventions](https://www.postgresql.org/docs/current/source-format.html): tabs for indentation, K&R brace style, descriptive variable names
 - Use `ereport()` / `elog()` for error reporting
-- Use `AllocateFile()` / `FreeFile()` instead of raw `fopen()` / `fclose()`
+- File I/O: in normal transaction context, use `AllocateFile()` / `FreeFile()` instead of raw `fopen()` / `fclose()`. The slow query log writer (`peql_flush_to_file()`) is a deliberate exception: it uses raw POSIX `open(O_APPEND)` / `write()` / `close()` so that each entry is a single atomic `write(2)`, and because it runs from `ExecutorEnd`, where the ResourceOwner may be in an unusual state (transaction abort, backend exit). Follow that pattern for any code that appends to the log file, and never use stdio there
 - Prefix all symbols with `peql_` to avoid namespace collisions
