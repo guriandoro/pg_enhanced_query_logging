@@ -85,7 +85,7 @@ perl -MIPC::Run -e 'print "ok\n"'
 perl -MPostgreSQL::Test::Cluster -e 'print "ok\n"'
 ```
 
-If any of these fail, install the missing package as shown above. The SQL regression tests (`make installcheck`) only need `pg_regress` and do not require any Perl modules.
+If any of these fail, install the missing package as shown above. `make installcheck` runs the TAP tests as well as the SQL regression tests, so it needs these Perl modules. The SQL regression tests on their own only need `pg_regress`.
 
 ## Disabling Default PostgreSQL Logging
 
@@ -110,22 +110,24 @@ The automated TAP tests handle this automatically -- each test spins up a fresh 
 Run the full automated test suite after building and installing:
 
 ```bash
-# SQL regression tests (GUC defaults, extension load/unload)
 make installcheck USE_PGXS=1
-
-# TAP tests (log output, rate limiting, metrics, all features)
-make prove_installcheck USE_PGXS=1
 ```
+
+Because the Makefile sets `TAP_TESTS = 1`, this one command runs both suites:
+first the SQL regression tests in `sql/` (GUC defaults, extension
+load/unload), then the TAP tests in `t/` (log output, rate limiting, metrics,
+all features). There is no separate `prove_installcheck` target when building
+with PGXS.
 
 Or specify `pg_config` explicitly:
 
 ```bash
 make installcheck USE_PGXS=1 PG_CONFIG=/path/to/pg_config
-make prove_installcheck USE_PGXS=1 PG_CONFIG=/path/to/pg_config
 ```
 
-**If you built PostgreSQL from source** and `make prove_installcheck` does
-not work, run `prove` directly with the required environment:
+**If you built PostgreSQL from source** and the TAP tests fail to start
+(for example because the `PostgreSQL::Test::*` modules are not installed),
+run `prove` directly with the required environment:
 
 ```bash
 export PATH=/path/to/pg-install/bin:$PATH

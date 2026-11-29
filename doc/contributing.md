@@ -10,7 +10,7 @@ Contributions are welcome. Here's how to get started:
    - SQL regression tests in `sql/` with expected output in `expected/`
    - TAP tests in `t/` for log output verification (use `t/PeqlNode.pm` for common setup)
 4. Ensure the extension compiles cleanly: `make USE_PGXS=1`
-5. Run the full test suite: `make installcheck USE_PGXS=1 && make prove_installcheck USE_PGXS=1`
+5. Run the full test suite: `make installcheck USE_PGXS=1` (runs both the SQL regression and TAP tests)
 6. Submit a pull request -- CI will run both test suites automatically on Ubuntu and macOS
 
 ## Code Style

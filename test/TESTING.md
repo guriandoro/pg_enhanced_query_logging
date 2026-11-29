@@ -880,13 +880,15 @@ Expected outputs: `expected/01_basic.out`, `expected/02_guc.out`, `expected/03_f
 ### 20.2 TAP Tests
 
 Verify log file creation, output format, rate limiting behavior, verbosity
-levels, buffer/WAL metrics, utility logging, and row count accuracy:
+levels, buffer/WAL metrics, utility logging, and row count accuracy. They run
+as part of `make installcheck` (see 20.1), right after the SQL regression
+tests, because the Makefile sets `TAP_TESTS = 1`:
 
 ```bash
-make prove_installcheck USE_PGXS=1 PG_CONFIG=/opt/postgresql/18.3/bin/pg_config
+make installcheck USE_PGXS=1 PG_CONFIG=/opt/postgresql/18.3/bin/pg_config
 ```
 
-Or run `prove` directly (required when PostgreSQL is built from source):
+Or run only the TAP tests with `prove` directly (required when PostgreSQL is built from source):
 
 ```bash
 export PG_REGRESS=/opt/postgresql/18.3/lib/pgxs/src/test/regress/pg_regress
