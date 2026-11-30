@@ -261,7 +261,7 @@ cat $PGDATA/log/peql-slow.log
 A full-verbosity entry looks like:
 
 ```
-# Time: 2026-02-27T23:10:00.123456
+# Time: 2026-02-27T23:10:00.123456+01:00
 # User@Host: agustin[agustin] @ [local] []
 # Thread_id: 12345  Schema: postgres.public
 # Query_time: 0.052311  Lock_time: 0.000000  Rows_sent: 10000  Rows_examined: 10000
@@ -271,7 +271,7 @@ A full-verbosity entry looks like:
 # Shared_blk_read_time: 0.000000  Shared_blk_write_time: 0.000000
 # WAL_records: 0  WAL_bytes: 0  WAL_fpi: 0
 # Plan_time: 0.000250
-# Full_scan: Yes  Temp_table: No  Temp_table_on_disk: No  Filesort: No  Filesort_on_disk: No
+# Full_scan: Yes  Tmp_table: No  Tmp_table_on_disk: No  Filesort: No  Filesort_on_disk: No
 # Mem_allocated: 32768
 SET timestamp=1772147400;
 SELECT generate_series(1, 10000);
@@ -826,7 +826,7 @@ grep "Plan_time" $PGDATA/log/peql-slow.log
 | `Full_scan: Yes` on SeqScan           | Any `SELECT` without an index                                         |
 | `Filesort: Yes` on ORDER BY           | Queries with `ORDER BY`                                               |
 | `Filesort_on_disk: Yes`               | Large sorts exceeding `work_mem` (set `work_mem = '64kB'` to force)   |
-| `Temp_table: Yes` on Material nodes   | Queries with CTEs or subqueries that materialize                      |
+| `Tmp_table: Yes` on Material nodes   | Queries with CTEs or subqueries that materialize                      |
 | JIT metrics appear                     | Lower `jit_above_cost` and run an expensive aggregate                 |
 | `Mem_allocated` appears                | When `peql.track_memory = on`                                         |
 | Verbosity levels work                  | `minimal` < `standard` < `full` produce progressively more fields     |
@@ -856,7 +856,7 @@ grep "Plan_time" $PGDATA/log/peql-slow.log
 # Force disk-based sort (Filesort_on_disk: Yes)
 psql -d postgres -c "SET work_mem = '64kB'; SELECT * FROM generate_series(1, 100000) AS n ORDER BY n DESC;" > /dev/null
 
-# Force temp-table on disk (Temp_table_on_disk: Yes)
+# Force temp-table on disk (Tmp_table_on_disk: Yes)
 psql -d postgres -c "SET work_mem = '64kB'; WITH big AS (SELECT generate_series(1, 100000) AS n) SELECT count(*) FROM big;" > /dev/null
 ```
 

@@ -19,15 +19,17 @@ SELECT * FROM generate_series(1, 10000) AS n ORDER BY n DESC;
 like($content, qr/Filesort: Yes/,
 	"large ORDER BY triggers Filesort: Yes");
 
-# ── Test 2: Temp_table with CTE ──
+# ── Test 2: Tmp_table with CTE ──
 $content = reset_and_get_log($node, query_sql => q{
 SET peql.log_verbosity = 'full';
 SET work_mem = '64kB';
 WITH big AS MATERIALIZED (SELECT generate_series(1, 10000) AS n) SELECT count(*) FROM big;
 });
 
-like($content, qr/Temp_table: Yes/,
-	"materialized CTE triggers Temp_table: Yes");
+like($content, qr/  Tmp_table: Yes/,
+	"materialized CTE triggers Tmp_table: Yes");
+like($content, qr/  Tmp_table_on_disk: Yes/,
+	"materialized CTE spilling past work_mem triggers Tmp_table_on_disk: Yes");
 
 # ── Test 3: Mem_allocated present when track_memory = on ──
 $content = reset_and_get_log($node, query_sql => q{

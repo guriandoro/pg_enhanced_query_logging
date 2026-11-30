@@ -9,7 +9,7 @@ The log format is designed to be parsed by `pt-query-digest --type slowlog`. Eve
 The core fields required by pt-query-digest, emitted at all verbosity levels:
 
 ```
-# Time: 2026-02-27T14:30:00.123456
+# Time: 2026-02-27T14:30:00.123456+01:00
 # User@Host: alice[alice] @ 192.168.1.10 []
 # Query_time: 0.523411  Lock_time: 0.000000  Rows_sent: 42  Rows_examined: 15000
 SET timestamp=1772147400;
@@ -21,7 +21,7 @@ SELECT * FROM orders WHERE status = 'pending';
 Adds connection metadata:
 
 ```
-# Time: 2026-02-27T14:30:00.123456
+# Time: 2026-02-27T14:30:00.123456+01:00
 # User@Host: alice[alice] @ 192.168.1.10 []
 # Thread_id: 12345  Schema: mydb.public
 # Bytes_sent: 4096
@@ -37,7 +37,7 @@ SELECT * FROM orders WHERE status = 'pending';
 Adds buffer, WAL, JIT, plan quality, and memory metrics:
 
 ```
-# Time: 2026-02-27T14:30:00.123456
+# Time: 2026-02-27T14:30:00.123456+01:00
 # User@Host: alice[alice] @ 192.168.1.10 []
 # Thread_id: 12345  Schema: mydb.public
 # Bytes_sent: 4096
@@ -50,7 +50,7 @@ Adds buffer, WAL, JIT, plan quality, and memory metrics:
 # Shared_blk_read_time: 0.001234  Shared_blk_write_time: 0.000000
 # WAL_records: 0  WAL_bytes: 0  WAL_fpi: 0
 # Plan_time: 0.002100
-# Full_scan: Yes  Temp_table: No  Temp_table_on_disk: No  Filesort: No  Filesort_on_disk: No
+# Full_scan: Yes  Tmp_table: No  Tmp_table_on_disk: No  Filesort: No  Filesort_on_disk: No
 # Mem_allocated: 32768
 SET timestamp=1772147400;
 SELECT * FROM orders WHERE status = 'pending';
@@ -63,7 +63,7 @@ bind parameter values and the `EXPLAIN ANALYZE` output are written in the
 entry's header, after all other `#` lines and just before `SET timestamp=`:
 
 ```
-# Time: 2026-02-27T14:30:00.123456
+# Time: 2026-02-27T14:30:00.123456+01:00
 # User@Host: alice[alice] @ 192.168.1.10 []
 # Query_time: 0.523411  Lock_time: 0.000000  Rows_sent: 42  Rows_examined: 15000
 # Parameters: $1 = 'pending', $2 = NULL
@@ -77,8 +77,8 @@ SELECT * FROM orders WHERE status = $1 OR note = $2;
 - `# Plan:` opens the plan. Each line of the EXPLAIN output, in any
   `peql.log_query_plan_format`, follows as a `# explain: ` line. This is the
   prefix MariaDB uses for EXPLAIN in its slow log: pt-query-digest ignores
-  these lines (the lowercase name is not a `# Key: Value` field), and PMM's
-  slow-log parser skips them. If EXPLAIN fails, the plan is
+  these lines (the lowercase name is not a `# Key: Value` field), and
+  pmm-agent's slow-log parser skips them. If EXPLAIN fails, the plan is
   `# explain: <unavailable>`.
 - Nothing follows the statement, so a plan or a parameter value can no
   longer be read as the header of the next entry.
@@ -90,14 +90,60 @@ SELECT * FROM orders WHERE status = $1 OR note = $2;
 > that read the old layout (for example, ones that look for the plan after
 > the query text, or that strip a leading `# ` from plan lines) must be
 > updated.
+>
+> The temp-table flags on the `# Full_scan:` line are now named
+> `Tmp_table` and `Tmp_table_on_disk`, as in the Percona Server slow log,
+> so that PMM Query Analytics shows them and pt-query-digest `--history`
+> stores them in its `Tmp_table_cnt`/`Tmp_table_sum` columns. Earlier versions
+> wrote `Temp_table` and `Temp_table_on_disk`; those names are not written
+> any more. Values (`Yes`/`No`) and their meaning are unchanged. Filters
+> and scripts that match the old names must be updated.
+>
+> The `# Time:` line now ends with its offset from UTC
+> (`2026-02-27T14:30:00.123456+01:00`) and is written in `log_timezone`.
+> Earlier versions wrote no offset and used each session's `TimeZone`, so
+> a session with a different `TimeZone` logged a different wall-clock time
+> for the same moment. Scripts that match the line with a pattern that ends
+> at the microseconds must allow for the offset. See
+> [The Time Line](#the-time-line).
+
+## The Time Line
+
+```
+# Time: 2026-02-27T14:30:00.123456+01:00
+```
+
+The time the entry was written, with microseconds and the offset from UTC,
+in the format MySQL uses with `log_timestamps = SYSTEM`. It is shown in the
+server's `log_timezone`, the same zone as PostgreSQL's own server log, so
+every entry in the file uses the same zone, whatever `TimeZone` each
+session sets. `SET timestamp=` holds the same instant as Unix epoch
+seconds.
+
+- PMM's slow-log parser reads the line as an RFC 3339 time and needs the
+  offset; without it, PMM gets no time for the event.
+- pt-query-digest reads the first 19 characters (`2026-02-27T14:30:00`) and
+  ignores the fraction and the offset. Its `ts` values and `Time range` are
+  wall-clock times in `log_timezone`. When sessions keep the server's
+  default `TimeZone` (usually the same zone as `log_timezone`), these are
+  the same times earlier versions showed. Run `--since` and `--until` with
+  times in `log_timezone`.
+- If the time can't be shown in `log_timezone` (which shouldn't happen), it
+  is written in UTC with a `Z` suffix, as MySQL does with
+  `log_timestamps = UTC`: `2026-02-27T13:30:00.123456Z`.
 
 ## Escaping of User-Controlled Text
 
-pt-query-digest and PMM parse the log line by line: a `# Key: value` line is
-a header field, `;` + newline + `#` ends an entry, and in PMM any line that
-starts with `#`, whitespace and an uppercase letter starts a new entry. So
-that a user can't forge, split or hide entries through names, values or
-statement text, PEQL escapes them:
+pt-query-digest and PMM (pmm-agent's own slow-log parser) read the log line
+by line: a `# Key: value` line is a header field, `;` + newline + `#` ends an
+entry, and in pmm-agent any line that starts with `# ` after the query
+starts a new entry. Both also give some statement lines a meaning: a line
+that starts with `use ` sets the database, `SET timestamp` and
+`SET insert_id` lines are dropped or read as settings, and lines that look
+like a MySQL server banner (`Time ...`, `Tcp port: ...`, `/... started with:`,
+`... mysqld, Version ...`) are dropped. So that a user can't forge, split or
+hide entries, or change their database, through names, values or statement
+text, PEQL escapes them:
 
 | Where | What is escaped |
 |-------|-----------------|
@@ -106,20 +152,31 @@ statement text, PEQL escapes them:
 | The client host in `User@Host` | Also space as `\x20`. `[local]` and IPv6 addresses are kept. |
 | `Parameters` values | Single quotes are doubled (`''`); `#` as `\x23`; a space right after `:` as `\x20` (so a value can't hold `Key: value`; `10:00:00` is kept). |
 | `# explain:` plan lines | `#` as `\x23`; a `;` at the end of a line as `\x3b`. A newline inside a string literal in a text-format plan starts another `# explain: ` line. |
-| Statement text | Kept byte for byte, except that a line starting with `#` gets one leading space (`" # ..."`). Single-line statements are never changed, so pt-query-digest fingerprints are the same as before. |
+| Statement text | Kept byte for byte, except that a line a parser would not read as query text gets one leading space (`" # ..."`, `" use x;"`). These are lines that start with `#`, `use ` (any case), `SET timestamp`, `SET insert_id` or `SET last_insert_id`, `Time` or `Tcp` (also `TCP`, `TcP`, ...) followed by whitespace, a line that starts with `/` and ends with `with:` (unless it is the last line), and a line that starts with `/` or an uppercase letter and contains `mysqld, Version`. Other statements are never changed, and the extra space doesn't change pt-query-digest or PMM fingerprints. |
 
 Ordinary names (lowercase letters, digits, `_`) are never changed.
+
+> **Known limitation (PMM).** pmm-agent splits every header line other than
+> `Time` and `User@Host` on spaces and reads each word as a metric: `Key:value`
+> sets metric `Key`, and a bare word sets a metric of that name to 0. A
+> parameter value keeps its spaces, so a value such as
+> `x Query_time:0 Schema:other y` changes that entry's `Query_time` and
+> database in PMM Query Analytics, and `x Log_slow_rate_limit:1000 y`
+> multiplies the counts of every query that pmm-agent aggregates in the same
+> minute. pt-query-digest isn't affected. If PMM reads this log and
+> untrusted input reaches bind parameters, leave
+> `peql.log_parameter_values` off.
 
 ## Field Reference
 
 | Field | Source | Verbosity | Description |
 |-------|--------|-----------|-------------|
-| `Time` | `GetCurrentTimestamp()` | all | ISO-8601 timestamp with microsecond precision |
+| `Time` | `GetCurrentTimestamp()` | all | When the entry was written: ISO-8601 timestamp with microsecond precision and UTC offset, in `log_timezone` (see [The Time Line](#the-time-line)) |
 | `User@Host` | `MyProcPort` | all | Connecting user and remote host |
 | `Thread_id` | `MyProcPid` | standard+ | PostgreSQL backend PID (Process ID) |
 | `Schema` | `fetch_search_path()` | standard+ | Database and schema in `db.schema` format |
 | `Bytes_sent` | `rows * plan_width` | standard+ | Estimated bytes sent to the client (planner row width times rows processed) |
-| `Query_id` | `PlannedStmt->queryId` | standard+ | Query identifier for cross-referencing with `pg_stat_statements` (requires `compute_query_id = on` or `auto`). Taken from the plan being executed, so executions of a prepared statement or cached plan carry the id of the prepared query, the same id `pg_stat_statements` uses |
+| `Query_id` | `PlannedStmt->queryId` | standard+ | Query identifier for cross-referencing with `pg_stat_statements` (requires `compute_query_id = on` or `auto`). Taken from the plan being executed, so executions of a prepared statement or cached plan carry the id of the prepared query, the same id `pg_stat_statements` uses. Written as a signed 64-bit integer, so it can be negative; see [Query_id Is Signed](#query_id-is-signed) |
 | `Query_time` | `Instrumentation.total` | all | Total execution time in seconds |
 | `Lock_time` | -- | all | Reserved (always 0; PostgreSQL doesn't expose per-query lock wait time the same way MySQL does) |
 | `Rows_sent` | `es_processed` (SELECT) | all | Rows returned to the client |
@@ -142,8 +199,8 @@ Ordinary names (lowercase letters, digits, `_`) are never changed.
 | `WAL_fpi` | `WalUsage` | full | Full-page images written |
 | `Plan_time` | Planner hook | full | Planning time in seconds (requires `peql.track_planning`). Shown only when the statement was planned for this execution; an execution that reuses a cached plan (prepared statements, plans cached by PL/pgSQL) has no planning and no `Plan_time` line |
 | `Full_scan` | Plan tree (SeqScan) | full | Whether the query performed a sequential scan |
-| `Temp_table` | Plan tree (Material) | full | Whether a materialization node was used |
-| `Temp_table_on_disk` | `temp_blks_written > 0` | full | Whether temp data spilled to disk |
+| `Tmp_table` | Plan tree (Material) | full | Whether a materialization node was used |
+| `Tmp_table_on_disk` | `temp_blks_written > 0` | full | Whether temp data spilled to disk |
 | `Filesort` | Plan tree (Sort) | full | Whether a sort operation was performed |
 | `Filesort_on_disk` | Tuplesort stats | full | Whether the sort spilled to disk |
 | `Table_io` | Per-node `BufferUsage` | full | Per-table I/O attribution showing buffer hits and reads for the top 5 tables |
@@ -161,6 +218,45 @@ Ordinary names (lowercase letters, digits, `_`) are never changed.
 | `Log_slow_rate_auto_max_bytes` | GUC | all (when adaptive) | Configured max bytes/second cluster-wide |
 | `Parameters` | Bind parameters | all (when `peql.log_parameter_values = on`) | Bind parameter values, escaped (see above) |
 | `Plan` | `EXPLAIN ANALYZE` | all (when `peql.log_query_plan = on`) | Opens the plan; followed by `# explain: ` lines |
+
+## Query_id Is Signed
+
+PostgreSQL query ids are signed 64-bit integers, and about half of them are
+negative. PEQL writes `Query_id` in the same signed form that
+`pg_stat_statements.queryid`, `pg_stat_activity.query_id` and `EXPLAIN
+(VERBOSE)` show, so a logged id can be compared with them as is:
+
+```sql
+SELECT calls, total_exec_time, query
+FROM pg_stat_statements
+WHERE queryid = -6432758210044805760;
+```
+
+What log readers see:
+
+- **pt-query-digest** keeps the exact value, but how it reports it depends
+  on the first `Query_id` it reads. If that value is negative, `Query_id` is
+  a string attribute and each class shows its id (`# Query id
+  -6432758210044805760`). If it is positive, `Query_id` is a numeric
+  attribute and the report shows a sum, minimum and maximum (such as
+  `224.54P`), which mean nothing for an id. In both cases
+  `$event->{Query_id}` holds the exact value, and
+  `--group-by Query_id` groups the report by PostgreSQL's id. See
+  [Using with pt-query-digest](pt-query-digest.md#grouping-by-query_id).
+- **PMM's slow-log parser** (`github.com/percona/go-mysql/log/slow`) reads
+  every unknown header field as an unsigned integer and ignores parse
+  errors, so a negative `Query_id` becomes `0` and a positive one is kept.
+  PMM Query Analytics doesn't use this field: it identifies slow-log queries
+  by a hash of their fingerprint, and for PostgreSQL it gets the id from
+  `pg_stat_statements` or `pg_stat_monitor`, in the same signed form PEQL
+  writes.
+
+PEQL doesn't write the id as unsigned: that would break direct comparison
+with `pg_stat_statements` and with the PostgreSQL ids in PMM, and
+pt-query-digest would always treat it as a number. If a tool needs an
+unsigned value, convert it in SQL with
+`CASE WHEN queryid < 0 THEN queryid::numeric + 18446744073709551616 ELSE queryid::numeric END`
+(2^64 = 18446744073709551616).
 
 ## Key Naming Conventions
 

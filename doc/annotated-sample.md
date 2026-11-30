@@ -45,7 +45,7 @@ peql.rate_limit_auto_max_bytes       = 10485760
 ## The Log Entry
 
 ```
-# Time: 2026-03-11T09:15:32.847291
+# Time: 2026-03-11T09:15:32.847291+01:00
 # User@Host: app_user[app_user] @ 10.0.1.42 []
 # Thread_id: 48712  Schema: mydb.public
 # Bytes_sent: 16384
@@ -58,7 +58,7 @@ peql.rate_limit_auto_max_bytes       = 10485760
 # Shared_blk_read_time: 0.024310  Shared_blk_write_time: 0.000000
 # WAL_records: 0  WAL_bytes: 0  WAL_fpi: 0
 # Plan_time: 0.003210
-# Full_scan: Yes  Temp_table: No  Temp_table_on_disk: Yes  Filesort: Yes  Filesort_on_disk: No
+# Full_scan: Yes  Tmp_table: No  Tmp_table_on_disk: Yes  Filesort: Yes  Filesort_on_disk: No
 # Table_io: public.orders (hit=3800 read=280), public.customers (hit=296 read=32)
 # JIT_functions: 4  JIT_generation_time: 0.001250  JIT_inlining_time: 0.000830  JIT_optimization_time: 0.002410  JIT_emission_time: 0.003100
 # Mem_allocated: 2097152
@@ -98,11 +98,11 @@ SELECT o.id, o.total, c.name
 ### Timestamp and Connection Identity
 
 ```
-# Time: 2026-03-11T09:15:32.847291
+# Time: 2026-03-11T09:15:32.847291+01:00
 # User@Host: app_user[app_user] @ 10.0.1.42 []
 ```
 
-- **Time** -- ISO-8601 timestamp (microsecond precision) of when the log entry was written.
+- **Time** -- ISO-8601 timestamp (microsecond precision) of when the log entry was written, with its offset from UTC. It is in the server's `log_timezone` (here `+01:00`), whatever the session's `TimeZone`. See [The Time Line](output-format.md#the-time-line).
 - **User@Host** -- The PostgreSQL role and the client's IP address, matching the MySQL slow log `User@Host` format so pt-query-digest can parse it.
 
 These lines appear at **all** verbosity levels. No special GUCs beyond `peql.enabled` and `peql.log_min_duration` are needed.
@@ -118,7 +118,7 @@ These lines appear at **all** verbosity levels. No special GUCs beyond `peql.ena
 - **Thread_id** -- The PostgreSQL backend PID (analogous to MySQL's thread ID).
 - **Schema** -- Database and active schema in `db.schema` format, derived from `search_path`.
 - **Bytes_sent** -- Estimated bytes sent to the client (planner row width times rows processed).
-- **Query_id** -- The query fingerprint from PostgreSQL's `compute_query_id`. Useful for cross-referencing with `pg_stat_statements`.
+- **Query_id** -- The query fingerprint from PostgreSQL's `compute_query_id`. Useful for cross-referencing with `pg_stat_statements`. It is signed, like `pg_stat_statements.queryid`, so it is often negative; PMM's slow-log parser reads a negative value as `0` (see [Query_id Is Signed](output-format.md#query_id-is-signed)).
 
 Requires: **`peql.log_verbosity = 'standard'`** or higher. `Query_id` additionally needs PostgreSQL's `compute_query_id = on` (or `auto`).
 
@@ -184,14 +184,14 @@ Requires: **`peql.log_verbosity = 'full'`** and **`peql.track_planning = on`**.
 ### Plan Quality Indicators
 
 ```
-# Full_scan: Yes  Temp_table: No  Temp_table_on_disk: Yes  Filesort: Yes  Filesort_on_disk: No
+# Full_scan: Yes  Tmp_table: No  Tmp_table_on_disk: Yes  Filesort: Yes  Filesort_on_disk: No
 ```
 
 Boolean flags derived by walking the executed plan tree:
 
 - **Full_scan** -- A `SeqScan` node was present (the query did a sequential/full table scan).
-- **Temp_table** -- A `Material` node was present (intermediate results were materialized).
-- **Temp_table_on_disk** -- Temp blocks were written to disk (`temp_blks_written > 0`).
+- **Tmp_table** -- A `Material` node was present (intermediate results were materialized).
+- **Tmp_table_on_disk** -- Temp blocks were written to disk (`temp_blks_written > 0`).
 - **Filesort** -- A `Sort` node was present.
 - **Filesort_on_disk** -- The sort spilled to disk (checked via `TuplesortInstrumentation`).
 
@@ -289,7 +289,7 @@ SELECT o.id, o.total, c.name
 - **SET timestamp** -- Unix epoch of the query's *start* time (not completion time). This is the standard MySQL slow log convention that pt-query-digest uses for time-window analysis.
 - **Query text** -- The full SQL statement. Parameterized queries show `$1`, `$2`, etc. as placeholders; the actual values appear in the `# Parameters:` line above when `peql.log_parameter_values` is enabled.
 
-Statement text is written as is, except that a line starting with `#` gets one leading space, so it can't be read as a header line (see [Output Format](output-format.md#escaping-of-user-controlled-text)).
+Statement text is written as is, except that a line starting with `#`, or one a slow-log parser would read as a `use`, `SET timestamp` or server banner line, gets one leading space, so it can't be read as a header line or change the entry's database (see [Output Format](output-format.md#escaping-of-user-controlled-text)).
 
 These lines appear at **all** verbosity levels.
 
@@ -317,7 +317,7 @@ Requires: **`peql.log_parameter_values = on`**.
 # explain:         ...
 ```
 
-The full `EXPLAIN ANALYZE` output from the just-completed execution. It is part of the header, after `# Parameters:` and before `SET timestamp=`. Every plan line is prefixed with `# explain: ` (the prefix MariaDB uses for EXPLAIN in its slow log), which pt-query-digest ignores and PMM skips, so the plan never becomes event attributes. In plan lines `#` is written as `\x23` and a `;` at the end of a line as `\x3b`. The plan includes:
+The full `EXPLAIN ANALYZE` output from the just-completed execution. It is part of the header, after `# Parameters:` and before `SET timestamp=`. Every plan line is prefixed with `# explain: ` (the prefix MariaDB uses for EXPLAIN in its slow log), which pt-query-digest ignores and pmm-agent skips, so the plan never becomes event attributes. In plan lines `#` is written as `\x23` and a `;` at the end of a line as `\x3b`. The plan includes:
 
 - **Actual rows and timing** per node (`es->analyze = true`, `es->timing = true`).
 - **Buffer counts** per node when verbosity is `full` (`es->buffers = true`).
