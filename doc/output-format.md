@@ -65,7 +65,7 @@ SELECT * FROM orders WHERE status = 'pending';
 | `Thread_id` | `MyProcPid` | standard+ | PostgreSQL backend PID (Process ID) |
 | `Schema` | `fetch_search_path()` | standard+ | Database and schema in `db.schema` format |
 | `Bytes_sent` | `rows * plan_width` | standard+ | Estimated bytes sent to the client (planner row width times rows processed) |
-| `Query_id` | `Query->queryId` | standard+ | Query identifier for cross-referencing with `pg_stat_statements` (requires `compute_query_id = on` or `auto`) |
+| `Query_id` | `PlannedStmt->queryId` | standard+ | Query identifier for cross-referencing with `pg_stat_statements` (requires `compute_query_id = on` or `auto`). Taken from the plan being executed, so executions of a prepared statement or cached plan carry the id of the prepared query, the same id `pg_stat_statements` uses |
 | `Query_time` | `Instrumentation.total` | all | Total execution time in seconds |
 | `Lock_time` | -- | all | Reserved (always 0; PostgreSQL doesn't expose per-query lock wait time the same way MySQL does) |
 | `Rows_sent` | `es_processed` (SELECT) | all | Rows returned to the client |
@@ -86,7 +86,7 @@ SELECT * FROM orders WHERE status = 'pending';
 | `WAL_records` | `WalUsage` | full | WAL records generated |
 | `WAL_bytes` | `WalUsage` | full | WAL bytes generated |
 | `WAL_fpi` | `WalUsage` | full | Full-page images written |
-| `Plan_time` | Planner hook | full | Planning time in seconds (requires `peql.track_planning`) |
+| `Plan_time` | Planner hook | full | Planning time in seconds (requires `peql.track_planning`). Shown only when the statement was planned for this execution; an execution that reuses a cached plan (prepared statements, plans cached by PL/pgSQL) has no planning and no `Plan_time` line |
 | `Full_scan` | Plan tree (SeqScan) | full | Whether the query performed a sequential scan |
 | `Temp_table` | Plan tree (Material) | full | Whether a materialization node was used |
 | `Temp_table_on_disk` | `temp_blks_written > 0` | full | Whether temp data spilled to disk |
@@ -94,7 +94,7 @@ SELECT * FROM orders WHERE status = 'pending';
 | `Filesort_on_disk` | Tuplesort stats | full | Whether the sort spilled to disk |
 | `Table_io` | Per-node `BufferUsage` | full | Per-table I/O attribution showing buffer hits and reads for the top 5 tables |
 | `Mem_allocated` | `MemoryContextMemAllocated()` | full | Bytes allocated in the query memory context (requires `peql.track_memory`) |
-| `Wait_events` | Periodic sampling | full | Histogram of wait events observed during execution (requires `peql.track_wait_events`) |
+| `Wait_events` | Periodic sampling | full | Histogram of wait events observed during execution (requires `peql.track_wait_events`). Includes the waits of statements run inside the query, such as those in a PL/pgSQL function; with `peql.log_nested = on` those statements' entries show their own waits too |
 | `JIT_functions` | `JitInstrumentation` | full | Number of JIT-compiled functions |
 | `JIT_generation_time` | `JitInstrumentation` | full | Time spent generating JIT code (seconds) |
 | `JIT_inlining_time` | `JitInstrumentation` | full | Time spent inlining JIT code (seconds) |
