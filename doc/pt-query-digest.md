@@ -92,12 +92,26 @@ The log format, including the escaping and the header position of
 `# Parameters:` and `# Plan:`, was checked with:
 
 - pt-query-digest 3.7.1 (`--type slowlog`).
-- The slow-log parser that PMM 3.9 to 3.11 use for Query Analytics
-  (`github.com/percona/go-mysql/log/slow`, version
-  `v0.0.0-20260721111653-2a02c0e64767`). It skips `# explain: ` lines.
+- pmm-agent's own slow-log parser, which PMM 3.9 to 3.11 use for Query
+  Analytics on MySQL slow logs (`agent/agents/mysql/slowlog/parser` in
+  `github.com/percona/pmm`, checked at v3.9.0 and v3.11.0; the parsing code
+  is the same in both). The log went through the parser, the aggregator and
+  the step that builds the Query Analytics metrics buckets. It skips
+  `# explain: ` lines. It shares only the event type, the aggregator and
+  fingerprinting with `github.com/percona/go-mysql`.
+- go-mysql's `log/slow` parser (`github.com/percona/go-mysql`, version
+  `v0.0.0-20260721111653-2a02c0e64767`, the version PMM 3.9 to 3.11 build
+  with). PMM doesn't use this parser for slow logs, but other tools do.
 
-Both report one event per entry, with the right user, query and
-`Query_time`, `Lock_time`, `Rows_sent`, `Rows_examined` and `Rows_affected`,
-at every `peql.log_verbosity`, with and without parameters and plans. A
-client host name from reverse DNS (`log_hostname = on`) that contains `[`,
-`]` or `#` is reported as is and doesn't change the parsed user or host.
+All three report one event per entry, with the right user, database, query
+and `Query_time`, `Lock_time`, `Rows_sent`, `Rows_examined` and
+`Rows_affected`, at every `peql.log_verbosity`, with and without parameters
+and plans. A client host name from reverse DNS (`log_hostname = on`) that
+contains `[`, `]` or `#` is reported as is and doesn't change the parsed
+user or host.
+
+One case is still open for pmm-agent: it reads each word of the
+`# Parameters:` line as a metric, so a crafted bind parameter value can
+change the entry's `Query_time` and other metrics and its database, and the
+query counts of the whole aggregation window. See the known limitation in
+[Output Format](output-format.md#escaping-of-user-controlled-text).
