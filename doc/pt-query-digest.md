@@ -35,6 +35,28 @@ The extended `# Key: Value` attributes are available in the event hash:
 pt-query-digest --type slowlog --filter '$event->{Full_scan} eq "Yes"' /path/to/peql-slow.log
 ```
 
+## Grouping by Query_id
+
+`Query_id` is PostgreSQL's query id, signed as in `pg_stat_statements`
+(see [Query_id Is Signed](output-format.md#query_id-is-signed)). To group
+the report by it instead of by pt-query-digest's own fingerprint:
+
+```bash
+pt-query-digest --type slowlog --group-by Query_id /path/to/peql-slow.log
+```
+
+The profile then lists each id, for example `-6432758210044805760`, which
+you can look up with
+`SELECT * FROM pg_stat_statements WHERE queryid = -6432758210044805760`.
+Entries without a `Query_id` (with `compute_query_id = off`, or below
+`standard` verbosity) are left out of such a report.
+
+In the default report, the `Query id` row of each class shows the id when
+the first `Query_id` in the log is negative. When the first one is positive,
+pt-query-digest treats the field as a number and shows a meaningless sum,
+minimum and maximum instead; `--group-by Query_id` or
+`$event->{Query_id}` in a `--filter` always give the exact value.
+
 ## Output to File
 
 ```bash
@@ -94,7 +116,8 @@ The log format, including the escaping and the header position of
 - pt-query-digest 3.7.1 (`--type slowlog`).
 - The slow-log parser that PMM 3.9 to 3.11 use for Query Analytics
   (`github.com/percona/go-mysql/log/slow`, version
-  `v0.0.0-20260721111653-2a02c0e64767`). It skips `# explain: ` lines.
+  `v0.0.0-20260721111653-2a02c0e64767`). It skips `# explain: ` lines, and
+  reads a negative `Query_id` as `0`, which PMM Query Analytics doesn't use.
 
 Both report one event per entry, with the right user, query and
 `Query_time`, `Lock_time`, `Rows_sent`, `Rows_examined` and `Rows_affected`,

@@ -119,7 +119,7 @@ Ordinary names (lowercase letters, digits, `_`) are never changed.
 | `Thread_id` | `MyProcPid` | standard+ | PostgreSQL backend PID (Process ID) |
 | `Schema` | `fetch_search_path()` | standard+ | Database and schema in `db.schema` format |
 | `Bytes_sent` | `rows * plan_width` | standard+ | Estimated bytes sent to the client (planner row width times rows processed) |
-| `Query_id` | `PlannedStmt->queryId` | standard+ | Query identifier for cross-referencing with `pg_stat_statements` (requires `compute_query_id = on` or `auto`). Taken from the plan being executed, so executions of a prepared statement or cached plan carry the id of the prepared query, the same id `pg_stat_statements` uses |
+| `Query_id` | `PlannedStmt->queryId` | standard+ | Query identifier for cross-referencing with `pg_stat_statements` (requires `compute_query_id = on` or `auto`). Taken from the plan being executed, so executions of a prepared statement or cached plan carry the id of the prepared query, the same id `pg_stat_statements` uses. Written as a signed 64-bit integer, so it can be negative; see [Query_id Is Signed](#query_id-is-signed) |
 | `Query_time` | `Instrumentation.total` | all | Total execution time in seconds |
 | `Lock_time` | -- | all | Reserved (always 0; PostgreSQL doesn't expose per-query lock wait time the same way MySQL does) |
 | `Rows_sent` | `es_processed` (SELECT) | all | Rows returned to the client |
@@ -161,6 +161,45 @@ Ordinary names (lowercase letters, digits, `_`) are never changed.
 | `Log_slow_rate_auto_max_bytes` | GUC | all (when adaptive) | Configured max bytes/second cluster-wide |
 | `Parameters` | Bind parameters | all (when `peql.log_parameter_values = on`) | Bind parameter values, escaped (see above) |
 | `Plan` | `EXPLAIN ANALYZE` | all (when `peql.log_query_plan = on`) | Opens the plan; followed by `# explain: ` lines |
+
+## Query_id Is Signed
+
+PostgreSQL query ids are signed 64-bit integers, and about half of them are
+negative. PEQL writes `Query_id` in the same signed form that
+`pg_stat_statements.queryid`, `pg_stat_activity.query_id` and `EXPLAIN
+(VERBOSE)` show, so a logged id can be compared with them as is:
+
+```sql
+SELECT calls, total_exec_time, query
+FROM pg_stat_statements
+WHERE queryid = -6432758210044805760;
+```
+
+What log readers see:
+
+- **pt-query-digest** keeps the exact value, but how it reports it depends
+  on the first `Query_id` it reads. If that value is negative, `Query_id` is
+  a string attribute and each class shows its id (`# Query id
+  -6432758210044805760`). If it is positive, `Query_id` is a numeric
+  attribute and the report shows a sum, minimum and maximum (such as
+  `224.54P`), which mean nothing for an id. In both cases
+  `$event->{Query_id}` holds the exact value, and
+  `--group-by Query_id` groups the report by PostgreSQL's id. See
+  [Using with pt-query-digest](pt-query-digest.md#grouping-by-query_id).
+- **PMM's slow-log parser** (`github.com/percona/go-mysql/log/slow`) reads
+  every unknown header field as an unsigned integer and ignores parse
+  errors, so a negative `Query_id` becomes `0` and a positive one is kept.
+  PMM Query Analytics doesn't use this field: it identifies slow-log queries
+  by a hash of their fingerprint, and for PostgreSQL it gets the id from
+  `pg_stat_statements` or `pg_stat_monitor`, in the same signed form PEQL
+  writes.
+
+PEQL doesn't write the id as unsigned: that would break direct comparison
+with `pg_stat_statements` and with the PostgreSQL ids in PMM, and
+pt-query-digest would always treat it as a number. If a tool needs an
+unsigned value, convert it in SQL with
+`CASE WHEN queryid < 0 THEN queryid::numeric + 18446744073709551616 ELSE queryid::numeric END`
+(2^64 = 18446744073709551616).
 
 ## Key Naming Conventions
 

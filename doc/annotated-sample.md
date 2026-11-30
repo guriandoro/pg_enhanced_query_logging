@@ -118,7 +118,7 @@ These lines appear at **all** verbosity levels. No special GUCs beyond `peql.ena
 - **Thread_id** -- The PostgreSQL backend PID (analogous to MySQL's thread ID).
 - **Schema** -- Database and active schema in `db.schema` format, derived from `search_path`.
 - **Bytes_sent** -- Estimated bytes sent to the client (planner row width times rows processed).
-- **Query_id** -- The query fingerprint from PostgreSQL's `compute_query_id`. Useful for cross-referencing with `pg_stat_statements`.
+- **Query_id** -- The query fingerprint from PostgreSQL's `compute_query_id`. Useful for cross-referencing with `pg_stat_statements`. It is signed, like `pg_stat_statements.queryid`, so it is often negative; PMM's slow-log parser reads a negative value as `0` (see [Query_id Is Signed](output-format.md#query_id-is-signed)).
 
 Requires: **`peql.log_verbosity = 'standard'`** or higher. `Query_id` additionally needs PostgreSQL's `compute_query_id = on` (or `auto`).
 
