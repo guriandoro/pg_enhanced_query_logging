@@ -2103,9 +2103,10 @@ peql_collect_plan_metrics(QueryDesc *queryDesc, PeqlPlanMetrics *metrics)
  * ──────────────────────────────────────────────────────────────────────────
  * Log escaping helpers
  *
- * The log is parsed line by line by pt-query-digest and PMM, which treat
- * "# Word: value" lines as header fields and ";\n#" (pt-query-digest) or
- * any "#<space><Uppercase>" line (PMM) as the start of a new entry.  Every
+ * The log is parsed line by line by pt-query-digest and by pmm-agent's own
+ * slow-log parser (PMM), which treat "# Word: value" lines as header fields
+ * and ";\n#" (pt-query-digest) or any "# " line after the query (pmm-agent)
+ * as the start of a new entry.  Every
  * user-controlled string that goes into the log passes through one of the
  * helpers below so that it cannot add a line, a field, or an entry.
  * ──────────────────────────────────────────────────────────────────────────
@@ -2205,12 +2206,94 @@ peql_append_escaped(StringInfo buf, const char *str, int flags)
 	}
 }
 
+static bool
+peql_is_hspace(char c)
+{
+	return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v';
+}
+
+/*
+ * Would a slow-log parser read this statement line as something other than
+ * query text?  "line" is "len" bytes, without its newline; "has_newline"
+ * says whether a newline follows it in the statement.  The parsers anchor
+ * all of these at the start of the line, so one leading space defeats them.
+ *
+ * - '#': a header line, or the start of the next entry.
+ * - "use " (any case): sets the database (pmm-agent and go-mysql when it
+ *   is the first query line, pt-query-digest before the query).
+ * - "SET timestamp", "SET insert_id", "SET last_insert_id": dropped from
+ *   the query (pmm-agent, go-mysql) or read as a property (pt-query-digest).
+ * - "Time ", "Tcp ", "TCP " and pt-query-digest's "T[cC][pP]\sPort:" and
+ *   "Time\s+Id\s+Command": dropped as server banner lines.
+ * - A line starting with '/' that ends with "with:" and a newline: dropped
+ *   by pmm-agent and go-mysql as the "mysqld ... started with:" banner.
+ * - A line starting with '/' or A-Z that holds "mysqld, Version": dropped
+ *   by pt-query-digest as the same banner.
+ */
+static bool
+peql_query_line_is_special(const char *line, size_t len, bool has_newline)
+{
+	if (len == 0)
+		return false;
+
+	if (line[0] == '#')
+		return true;
+
+	/* Go's (?i) also folds U+017F (long s, UTF-8 C5 BF) to 's'. */
+	if (line[0] == 'u' || line[0] == 'U')
+	{
+		size_t		i = 1;
+
+		if (i < len && (line[i] == 's' || line[i] == 'S'))
+			i++;
+		else if (i + 1 < len && (unsigned char) line[i] == 0xC5 &&
+				 (unsigned char) line[i + 1] == 0xBF)
+			i += 2;
+		else
+			i = 0;
+		if (i > 0 && i + 1 < len && (line[i] == 'e' || line[i] == 'E') &&
+			line[i + 1] == ' ')
+			return true;
+	}
+
+	if (len >= 4 && strncmp(line, "SET ", 4) == 0 &&
+		((len >= 13 && strncmp(line + 4, "timestamp", 9) == 0) ||
+		 (len >= 13 && strncmp(line + 4, "insert_id", 9) == 0) ||
+		 (len >= 18 && strncmp(line + 4, "last_insert_id", 14) == 0)))
+		return true;
+
+	if (line[0] == 'T' && len >= 4 &&
+		((strncmp(line, "Time", 4) == 0 && len >= 5 && peql_is_hspace(line[4])) ||
+		 ((line[1] == 'c' || line[1] == 'C') &&
+		  (line[2] == 'p' || line[2] == 'P') && peql_is_hspace(line[3]))))
+		return true;
+
+	if (line[0] == '/' && has_newline && len >= 5 &&
+		memcmp(line + len - 5, "with:", 5) == 0)
+		return true;
+
+	if (line[0] == '/' || (line[0] >= 'A' && line[0] <= 'Z'))
+	{
+		for (size_t i = 0; i + 15 <= len; i++)
+		{
+			if (memcmp(line + i, "mysqld,", 7) == 0 &&
+				peql_is_hspace(line[i + 7]) &&
+				memcmp(line + i + 8, "Version", 7) == 0)
+				return true;
+		}
+	}
+
+	return false;
+}
+
 /*
  * Append statement text.  The text is kept as is, except that a line that
- * starts with '#' gets one leading space.  That way no line of the
- * statement can be taken for a header line, and ";\n#" never occurs
- * inside it.  Single-line statements and statements with no line starting
- * with '#' are written byte for byte, so their fingerprints don't change.
+ * a slow-log parser would not read as query text (one that starts with '#',
+ * "use ", "SET timestamp", ...; see peql_query_line_is_special()) gets one
+ * leading space.  That way no line of the statement can be taken for a
+ * header line, a database change or a banner, and ";\n#" never occurs
+ * inside it.  Other lines, and so ordinary statements, are written byte for
+ * byte, so their fingerprints don't change.
  */
 static void
 peql_append_query_text(StringInfo buf, const char *text)
@@ -2219,12 +2302,12 @@ peql_append_query_text(StringInfo buf, const char *text)
 
 	for (;;)
 	{
-		const char *nl;
+		const char *nl = strchr(p, '\n');
+		size_t		len = nl ? (size_t) (nl - p) : strlen(p);
 
-		if (*p == '#')
+		if (peql_query_line_is_special(p, len, nl != NULL))
 			appendStringInfoChar(buf, ' ');
 
-		nl = strchr(p, '\n');
 		if (nl == NULL)
 		{
 			appendStringInfoString(buf, p);

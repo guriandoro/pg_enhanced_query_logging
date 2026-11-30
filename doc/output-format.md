@@ -77,8 +77,8 @@ SELECT * FROM orders WHERE status = $1 OR note = $2;
 - `# Plan:` opens the plan. Each line of the EXPLAIN output, in any
   `peql.log_query_plan_format`, follows as a `# explain: ` line. This is the
   prefix MariaDB uses for EXPLAIN in its slow log: pt-query-digest ignores
-  these lines (the lowercase name is not a `# Key: Value` field), and PMM's
-  slow-log parser skips them. If EXPLAIN fails, the plan is
+  these lines (the lowercase name is not a `# Key: Value` field), and
+  pmm-agent's slow-log parser skips them. If EXPLAIN fails, the plan is
   `# explain: <unavailable>`.
 - Nothing follows the statement, so a plan or a parameter value can no
   longer be read as the header of the next entry.
@@ -134,11 +134,16 @@ seconds.
 
 ## Escaping of User-Controlled Text
 
-pt-query-digest and PMM parse the log line by line: a `# Key: value` line is
-a header field, `;` + newline + `#` ends an entry, and in PMM any line that
-starts with `#`, whitespace and an uppercase letter starts a new entry. So
-that a user can't forge, split or hide entries through names, values or
-statement text, PEQL escapes them:
+pt-query-digest and PMM (pmm-agent's own slow-log parser) read the log line
+by line: a `# Key: value` line is a header field, `;` + newline + `#` ends an
+entry, and in pmm-agent any line that starts with `# ` after the query
+starts a new entry. Both also give some statement lines a meaning: a line
+that starts with `use ` sets the database, `SET timestamp` and
+`SET insert_id` lines are dropped or read as settings, and lines that look
+like a MySQL server banner (`Time ...`, `Tcp port: ...`, `/... started with:`,
+`... mysqld, Version ...`) are dropped. So that a user can't forge, split or
+hide entries, or change their database, through names, values or statement
+text, PEQL escapes them:
 
 | Where | What is escaped |
 |-------|-----------------|
@@ -147,9 +152,20 @@ statement text, PEQL escapes them:
 | The client host in `User@Host` | Also space as `\x20`. `[local]` and IPv6 addresses are kept. |
 | `Parameters` values | Single quotes are doubled (`''`); `#` as `\x23`; a space right after `:` as `\x20` (so a value can't hold `Key: value`; `10:00:00` is kept). |
 | `# explain:` plan lines | `#` as `\x23`; a `;` at the end of a line as `\x3b`. A newline inside a string literal in a text-format plan starts another `# explain: ` line. |
-| Statement text | Kept byte for byte, except that a line starting with `#` gets one leading space (`" # ..."`). Single-line statements are never changed, so pt-query-digest fingerprints are the same as before. |
+| Statement text | Kept byte for byte, except that a line a parser would not read as query text gets one leading space (`" # ..."`, `" use x;"`). These are lines that start with `#`, `use ` (any case), `SET timestamp`, `SET insert_id` or `SET last_insert_id`, `Time` or `Tcp` (also `TCP`, `TcP`, ...) followed by whitespace, a line that starts with `/` and ends with `with:` (unless it is the last line), and a line that starts with `/` or an uppercase letter and contains `mysqld, Version`. Other statements are never changed, and the extra space doesn't change pt-query-digest or PMM fingerprints. |
 
 Ordinary names (lowercase letters, digits, `_`) are never changed.
+
+> **Known limitation (PMM).** pmm-agent splits every header line other than
+> `Time` and `User@Host` on spaces and reads each word as a metric: `Key:value`
+> sets metric `Key`, and a bare word sets a metric of that name to 0. A
+> parameter value keeps its spaces, so a value such as
+> `x Query_time:0 Schema:other y` changes that entry's `Query_time` and
+> database in PMM Query Analytics, and `x Log_slow_rate_limit:1000 y`
+> multiplies the counts of every query that pmm-agent aggregates in the same
+> minute. pt-query-digest isn't affected. If PMM reads this log and
+> untrusted input reaches bind parameters, leave
+> `peql.log_parameter_values` off.
 
 ## Field Reference
 

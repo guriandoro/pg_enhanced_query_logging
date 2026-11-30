@@ -289,7 +289,7 @@ SELECT o.id, o.total, c.name
 - **SET timestamp** -- Unix epoch of the query's *start* time (not completion time). This is the standard MySQL slow log convention that pt-query-digest uses for time-window analysis.
 - **Query text** -- The full SQL statement. Parameterized queries show `$1`, `$2`, etc. as placeholders; the actual values appear in the `# Parameters:` line above when `peql.log_parameter_values` is enabled.
 
-Statement text is written as is, except that a line starting with `#` gets one leading space, so it can't be read as a header line (see [Output Format](output-format.md#escaping-of-user-controlled-text)).
+Statement text is written as is, except that a line starting with `#`, or one a slow-log parser would read as a `use`, `SET timestamp` or server banner line, gets one leading space, so it can't be read as a header line or change the entry's database (see [Output Format](output-format.md#escaping-of-user-controlled-text)).
 
 These lines appear at **all** verbosity levels.
 
@@ -317,7 +317,7 @@ Requires: **`peql.log_parameter_values = on`**.
 # explain:         ...
 ```
 
-The full `EXPLAIN ANALYZE` output from the just-completed execution. It is part of the header, after `# Parameters:` and before `SET timestamp=`. Every plan line is prefixed with `# explain: ` (the prefix MariaDB uses for EXPLAIN in its slow log), which pt-query-digest ignores and PMM skips, so the plan never becomes event attributes. In plan lines `#` is written as `\x23` and a `;` at the end of a line as `\x3b`. The plan includes:
+The full `EXPLAIN ANALYZE` output from the just-completed execution. It is part of the header, after `# Parameters:` and before `SET timestamp=`. Every plan line is prefixed with `# explain: ` (the prefix MariaDB uses for EXPLAIN in its slow log), which pt-query-digest ignores and pmm-agent skips, so the plan never becomes event attributes. In plan lines `#` is written as `\x23` and a `;` at the end of a line as `\x3b`. The plan includes:
 
 - **Actual rows and timing** per node (`es->analyze = true`, `es->timing = true`).
 - **Buffer counts** per node when verbosity is `full` (`es->buffers = true`).

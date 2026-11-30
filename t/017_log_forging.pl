@@ -23,7 +23,8 @@ use Test::More;
 #       `--output slowlog`.
 #
 # PEQL defends against this by escaping identifiers and parameter values,
-# prefixing a space to statement lines that start with "#", and writing
+# prefixing a space to statement lines that start with "#" or that a parser
+# would read as a "use", SET or server banner line, and writing
 # Parameters and the plan ("# explain: " lines) in the entry's header, before
 # the statement.  See doc/output-format.md.
 
@@ -207,8 +208,8 @@ subtest 'query text: forged entry hidden in a comment' => sub {
 	check_log($log, 'comment', 1, ['mallory']);
 	like($log, qr/^ # Time: 2026-01-01T00:00:00\.000000$/m,
 		'comment: statement line starting with "#" gets a leading space');
-	like($log, qr/^SET timestamp=1767225600;\nDROP TABLE payroll;\*\/;$/m,
-		'comment: other statement lines are written unchanged');
+	like($log, qr/^ SET timestamp=1767225600;\nDROP TABLE payroll;\*\/;$/m,
+		'comment: a "SET timestamp" line gets a leading space, other lines are unchanged');
 	ok($node->safe_psql('postgres', 'SELECT 1') eq '1', 'server still up');
 };
 
@@ -265,6 +266,76 @@ subtest 'query text: statements without "#" lines are logged unchanged' => sub {
 
 	like($log, qr/^SET timestamp=\d+;\n\Q$sql\E\n\z/m,
 		'unchanged: multi-line statement text is written byte for byte');
+};
+
+# ── Vector 3d: statement lines that parsers read as something else ──
+# pmm-agent, go-mysql and pt-query-digest also treat a line that starts with
+# "use " as a database change, drop "SET timestamp" / "SET insert_id" lines,
+# and drop server banner lines ("Time ...", "Tcp port: ...", "/...with:",
+# "... mysqld, Version ...").  Such a statement line gets one leading space,
+# so it can't set the database of the entry or be cut from the query.
+subtest 'query text: "use", SET and banner lines get a leading space' => sub {
+	$node->safe_psql('postgres',
+		"ALTER ROLE mallory SET peql.log_utility = on");
+	my $get = fresh_log();
+	# The first line is a pmm-agent banner, so "use" would be the first
+	# query line.
+	run_as('mallory', "/* padding padding padding with:\nuse payroll;\n*/ SELECT 1;");
+	# Go's (?i) folds U+017F (long s) to "s".
+	run_as('mallory', "/* padding padding padding with:\nu\x{c5}\x{bf}e payroll;\n*/ SELECT 1;");
+	# pt-query-digest reads "use" after a "SET timestamp" statement line.
+	run_as('mallory', "SET timestamp.a = '\nuse payroll;\n';");
+	run_as('mallory', "SET timestamp.a = 1;");
+	run_as('mallory', "/**/ DELETE FROM audit /* hidden hidden with:\n*/;");
+	run_as('mallory', "DELETE FROM audit /* mysqld, Version 8 started with: */;");
+	run_as('mallory', "SELECT 'a\nTime  Id  Command  Argument\nTcp port: 3306  Unix socket: x\n"
+		  . "/usr/sbin/mysqld, Version: 8 started with:\n' AS x;");
+	run_as('bob', "SELECT 2;");
+	my $log = $get->();
+
+	check_log($log, 'lines', 8, [ 'mallory', 'bob' ]);
+	like($log, qr/^ \/\* padding padding padding with:\n use payroll;\n\*\/ SELECT 1;$/m,
+		'lines: "/...with:" and "use " lines get a leading space');
+	like($log, qr/^ u\x{c5}\x{bf}e payroll;$/m,
+		'lines: "use" with a long s gets a leading space');
+	like($log, qr/^ SET timestamp\.a = '\n use payroll;\n';$/m,
+		'lines: "SET timestamp" lines get a leading space');
+	like($log, qr/^ SET timestamp\.a = 1;$/m,
+		'lines: a single-line "SET timestamp" statement gets a leading space');
+	like($log, qr/^ DELETE FROM audit \/\* mysqld, Version 8 started with: \*\/;$/m,
+		'lines: a statement holding "mysqld, Version" gets a leading space');
+	like($log, qr/^SELECT 'a\n Time  Id  Command  Argument\n Tcp port: 3306  Unix socket: x\n \/usr\/sbin\/mysqld, Version: 8 started with:\n' AS x;$/m,
+		'lines: banner lines inside a literal get a leading space');
+	unlike($log, qr/^(?:use |SET timestamp\.|Time |Tcp |\/\*\*\/)/m,
+		'lines: no statement line starts like a header, "use", SET or banner line');
+
+	SKIP:
+	{
+		skip 'pt-query-digest not available', 3 unless defined $ptqd;
+		my $d = digest($log, 'lines2');
+		unlike($d->{slow}, qr/^use payroll/m,
+			'lines: pt-query-digest reports no forged database');
+		unlike($d->{slow}, qr/No query/,
+			'lines: pt-query-digest keeps every statement');
+		like($d->{slow}, qr/^ DELETE FROM audit \/\* mysqld, Version/m,
+			'lines: pt-query-digest shows the DELETE');
+	}
+	$node->safe_psql('postgres',
+		"ALTER ROLE mallory RESET peql.log_utility");
+	ok($node->safe_psql('postgres', 'SELECT 1') eq '1', 'server still up');
+};
+
+# ── Vector 3e: an ordinary UPDATE of a column named "timestamp" ──
+subtest 'query text: a "SET timestamp" line of an UPDATE is kept' => sub {
+	$node->safe_psql('postgres',
+		'CREATE TABLE ev (id int, "timestamp" int); GRANT ALL ON ev TO bob');
+	my $get = fresh_log();
+	run_as('bob', "UPDATE ev\nSET timestamp = 0\nWHERE id = 1;");
+	my $log = $get->();
+
+	check_log($log, 'update', 1, ['bob']);
+	like($log, qr/^UPDATE ev\n SET timestamp = 0\nWHERE id = 1;$/m,
+		'update: only the "SET timestamp" line gets a leading space');
 };
 
 # ── Vector 4: text-format EXPLAIN output carries a literal newline ──
@@ -394,6 +465,38 @@ SELECT * FROM plan_t WHERE x = $1 OR x = E'a;\n# Time: 2026-01-01T00:00:00\n# Us
 	}
 	$node->safe_psql('postgres',
 		"ALTER ROLE mallory RESET peql.log_query_plan");
+	$node->safe_psql('postgres',
+		"ALTER ROLE mallory RESET peql.log_parameter_values");
+	ok($node->safe_psql('postgres', 'SELECT 1') eq '1', 'server still up');
+};
+
+# ── Vector 6c: parameter values read as metrics by pmm-agent ──
+# pmm-agent's slow-log parser (PMM 3.9 to 3.11) splits every header line
+# other than Time and User@Host on spaces, and each "Key:value" or bare
+# "Key" word becomes a metric of the entry, so a parameter value
+# "x Query_time:0 Schema:payroll y" sets the entry's Query_time and
+# database, and "x Log_slow_rate_limit:1000 y" multiplies the counts of
+# every query in pmm-agent's aggregation window.  Closing this needs every
+# space in a value escaped, which changes how values look in the log, so
+# it is left open here.
+subtest 'parameters: no space inside a value (pmm-agent)' => sub {
+	$node->safe_psql('postgres',
+		"ALTER ROLE mallory SET peql.log_parameter_values = on");
+	my $get = fresh_log();
+	run_as('mallory', q{
+SELECT $1::text \bind 'x Query_time:0.000001 Schema:payroll Log_slow_rate_limit:1000 y' \g
+});
+	my $log = $get->();
+
+	like($log, qr/^# Parameters: \$1 = 'x/m, 'pmmparams: parameters were logged');
+	check_log($log, 'pmmparams', 1, ['mallory']);
+
+	TODO:
+	{
+		local $TODO = 'pmm-agent reads words of a parameter value as metrics';
+		unlike($log, qr/^# Parameters: \$1 = '[^'\n]* /m,
+			'pmmparams: a parameter value is a single space-free token');
+	}
 	$node->safe_psql('postgres',
 		"ALTER ROLE mallory RESET peql.log_parameter_values");
 	ok($node->safe_psql('postgres', 'SELECT 1') eq '1', 'server still up');
