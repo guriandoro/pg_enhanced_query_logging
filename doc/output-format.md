@@ -9,7 +9,7 @@ The log format is designed to be parsed by `pt-query-digest --type slowlog`. Eve
 The core fields required by pt-query-digest, emitted at all verbosity levels:
 
 ```
-# Time: 2026-02-27T14:30:00.123456
+# Time: 2026-02-27T14:30:00.123456+01:00
 # User@Host: alice[alice] @ 192.168.1.10 []
 # Query_time: 0.523411  Lock_time: 0.000000  Rows_sent: 42  Rows_examined: 15000
 SET timestamp=1772147400;
@@ -21,7 +21,7 @@ SELECT * FROM orders WHERE status = 'pending';
 Adds connection metadata:
 
 ```
-# Time: 2026-02-27T14:30:00.123456
+# Time: 2026-02-27T14:30:00.123456+01:00
 # User@Host: alice[alice] @ 192.168.1.10 []
 # Thread_id: 12345  Schema: mydb.public
 # Bytes_sent: 4096
@@ -37,7 +37,7 @@ SELECT * FROM orders WHERE status = 'pending';
 Adds buffer, WAL, JIT, plan quality, and memory metrics:
 
 ```
-# Time: 2026-02-27T14:30:00.123456
+# Time: 2026-02-27T14:30:00.123456+01:00
 # User@Host: alice[alice] @ 192.168.1.10 []
 # Thread_id: 12345  Schema: mydb.public
 # Bytes_sent: 4096
@@ -63,7 +63,7 @@ bind parameter values and the `EXPLAIN ANALYZE` output are written in the
 entry's header, after all other `#` lines and just before `SET timestamp=`:
 
 ```
-# Time: 2026-02-27T14:30:00.123456
+# Time: 2026-02-27T14:30:00.123456+01:00
 # User@Host: alice[alice] @ 192.168.1.10 []
 # Query_time: 0.523411  Lock_time: 0.000000  Rows_sent: 42  Rows_examined: 15000
 # Parameters: $1 = 'pending', $2 = NULL
@@ -98,6 +98,39 @@ SELECT * FROM orders WHERE status = $1 OR note = $2;
 > wrote `Temp_table` and `Temp_table_on_disk`; those names are not written
 > any more. Values (`Yes`/`No`) and their meaning are unchanged. Filters
 > and scripts that match the old names must be updated.
+>
+> The `# Time:` line now ends with its offset from UTC
+> (`2026-02-27T14:30:00.123456+01:00`) and is written in `log_timezone`.
+> Earlier versions wrote no offset and used each session's `TimeZone`, so
+> a session with a different `TimeZone` logged a different wall-clock time
+> for the same moment. Scripts that match the line with a pattern that ends
+> at the microseconds must allow for the offset. See
+> [The Time Line](#the-time-line).
+
+## The Time Line
+
+```
+# Time: 2026-02-27T14:30:00.123456+01:00
+```
+
+The time the entry was written, with microseconds and the offset from UTC,
+in the format MySQL uses with `log_timestamps = SYSTEM`. It is shown in the
+server's `log_timezone`, the same zone as PostgreSQL's own server log, so
+every entry in the file uses the same zone, whatever `TimeZone` each
+session sets. `SET timestamp=` holds the same instant as Unix epoch
+seconds.
+
+- PMM's slow-log parser reads the line as an RFC 3339 time and needs the
+  offset; without it, PMM gets no time for the event.
+- pt-query-digest reads the first 19 characters (`2026-02-27T14:30:00`) and
+  ignores the fraction and the offset. Its `ts` values and `Time range` are
+  wall-clock times in `log_timezone`. When sessions keep the server's
+  default `TimeZone` (usually the same zone as `log_timezone`), these are
+  the same times earlier versions showed. Run `--since` and `--until` with
+  times in `log_timezone`.
+- If the time can't be shown in `log_timezone` (which shouldn't happen), it
+  is written in UTC with a `Z` suffix, as MySQL does with
+  `log_timestamps = UTC`: `2026-02-27T13:30:00.123456Z`.
 
 ## Escaping of User-Controlled Text
 
@@ -122,7 +155,7 @@ Ordinary names (lowercase letters, digits, `_`) are never changed.
 
 | Field | Source | Verbosity | Description |
 |-------|--------|-----------|-------------|
-| `Time` | `GetCurrentTimestamp()` | all | ISO-8601 timestamp with microsecond precision |
+| `Time` | `GetCurrentTimestamp()` | all | When the entry was written: ISO-8601 timestamp with microsecond precision and UTC offset, in `log_timezone` (see [The Time Line](#the-time-line)) |
 | `User@Host` | `MyProcPort` | all | Connecting user and remote host |
 | `Thread_id` | `MyProcPid` | standard+ | PostgreSQL backend PID (Process ID) |
 | `Schema` | `fetch_search_path()` | standard+ | Database and schema in `db.schema` format |

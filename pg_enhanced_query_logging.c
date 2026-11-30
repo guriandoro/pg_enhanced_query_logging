@@ -454,6 +454,7 @@ static void peql_append_params(StringInfo buf, ParamListInfo params);
 
 /* Common header formatting (Time, User@Host, timestamp computation). */
 static pg_time_t peql_format_header(StringInfo buf, double duration_ms);
+static void peql_format_time(char *timebuf, size_t len, TimestampTz now);
 
 /* Escaping of user-controlled text written into the log. */
 #define PEQL_ESC_IDENT	0x01	/* identifier: also space, [, ], : */
@@ -2268,6 +2269,70 @@ peql_append_plan_lines(StringInfo buf, const char *plan)
 }
 
 /*
+ * Format "now" for the # Time: line as an RFC 3339 / ISO 8601 timestamp
+ * with microseconds and an explicit UTC offset, for example
+ * 2026-02-27T14:30:00.123456+01:00.
+ *
+ * The time is shown in log_timezone, the zone PostgreSQL uses for its own
+ * server log, so every entry in the file uses the same zone whatever the
+ * session's TimeZone is. The offset makes the value unambiguous: PMM's
+ * slow-log parser (go-mysql) needs it to parse the line at all, and it is
+ * the format MySQL writes with log_timestamps = SYSTEM. pt-query-digest
+ * reads the first 19 characters and ignores the offset.
+ *
+ * If the time can't be shown in log_timezone, or that zone's offset isn't
+ * a whole number of minutes (which RFC 3339 can't express), the time is
+ * written in UTC with a "Z" suffix instead, as MySQL does with
+ * log_timestamps = UTC. That is still a correct, unambiguous time. Neither
+ * should happen: PostgreSQL rejects a log_timezone whose offset has
+ * seconds, and the current time is always in range.
+ */
+static void
+peql_format_time(char *timebuf, size_t len, TimestampTz now)
+{
+	struct pg_tm tm;
+	fsec_t		fsec;
+	int			tz;
+
+	if (log_timezone != NULL &&
+		timestamp2tm(now, &tz, &tm, &fsec, NULL, log_timezone) == 0 &&
+		tz % SECS_PER_MINUTE == 0)
+	{
+		/* timestamp2tm returns the offset in seconds west of UTC */
+		int			offset_min = -tz / SECS_PER_MINUTE;
+		char		sign = '+';
+
+		if (offset_min < 0)
+		{
+			sign = '-';
+			offset_min = -offset_min;
+		}
+		snprintf(timebuf, len,
+				 "%04d-%02d-%02dT%02d:%02d:%02d.%06d%c%02d:%02d",
+				 tm.tm_year, tm.tm_mon, tm.tm_mday,
+				 tm.tm_hour, tm.tm_min, tm.tm_sec, (int) fsec,
+				 sign, offset_min / MINS_PER_HOUR, offset_min % MINS_PER_HOUR);
+	}
+	else if (timestamp2tm(now, NULL, &tm, &fsec, NULL, NULL) == 0)
+	{
+		/* With a NULL tzp, timestamp2tm does no zone conversion: UTC. */
+		snprintf(timebuf, len,
+				 "%04d-%02d-%02dT%02d:%02d:%02d.%06dZ",
+				 tm.tm_year, tm.tm_mon, tm.tm_mday,
+				 tm.tm_hour, tm.tm_min, tm.tm_sec, (int) fsec);
+	}
+	else
+	{
+		/*
+		 * Out of range; can't happen for GetCurrentTimestamp(). Write the
+		 * epoch rather than an invalid date, so that both parsers still
+		 * read the line.
+		 */
+		snprintf(timebuf, len, "1970-01-01T00:00:00.000000Z");
+	}
+}
+
+/*
  * ──────────────────────────────────────────────────────────────────────────
  * Common header formatter
  *
@@ -2280,8 +2345,7 @@ peql_format_header(StringInfo buf, double duration_ms)
 {
 	TimestampTz	now;
 	pg_time_t	stamp_time;
-	char		timebuf[128];
-	int			usec;
+	char		timebuf[64];
 	const char *user  = NULL;
 	const char *host  = NULL;
 
@@ -2295,31 +2359,7 @@ peql_format_header(StringInfo buf, double duration_ms)
 
 	now = GetCurrentTimestamp();
 	stamp_time = timestamptz_to_time_t(now);
-
-	{
-		struct pg_tm tm_result;
-		fsec_t		fsec;
-		int			tz;
-
-		if (timestamp2tm(now, &tz, &tm_result, &fsec, NULL, NULL) != 0)
-		{
-			snprintf(timebuf, sizeof(timebuf), "0000-00-00T00:00:00.000000");
-			usec = 0;
-		}
-		else
-		{
-			usec = (int) fsec;
-			snprintf(timebuf, sizeof(timebuf),
-					 "%04d-%02d-%02dT%02d:%02d:%02d.%06d",
-					 tm_result.tm_year,
-					 tm_result.tm_mon,
-					 tm_result.tm_mday,
-					 tm_result.tm_hour,
-					 tm_result.tm_min,
-					 tm_result.tm_sec,
-					 usec);
-		}
-	}
+	peql_format_time(timebuf, sizeof(timebuf), now);
 
 	appendStringInfo(buf, "# Time: %s\n", timebuf);
 	appendStringInfoString(buf, "# User@Host: ");
@@ -2342,7 +2382,7 @@ peql_format_header(StringInfo buf, double duration_ms)
  * pt-query-digest --type slowlog can parse it directly.
  *
  * Minimum output (all verbosity levels):
- *   # Time: <ISO-8601>
+ *   # Time: <ISO-8601 with UTC offset, in log_timezone>
  *   # User@Host: user[user] @ host []
  *   # Query_time: N.NNNNNN  Lock_time: 0.000000  Rows_sent: N  Rows_examined: N
  *   SET timestamp=N;

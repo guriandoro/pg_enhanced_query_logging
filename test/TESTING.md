@@ -261,7 +261,7 @@ cat $PGDATA/log/peql-slow.log
 A full-verbosity entry looks like:
 
 ```
-# Time: 2026-02-27T23:10:00.123456
+# Time: 2026-02-27T23:10:00.123456+01:00
 # User@Host: agustin[agustin] @ [local] []
 # Thread_id: 12345  Schema: postgres.public
 # Query_time: 0.052311  Lock_time: 0.000000  Rows_sent: 10000  Rows_examined: 10000
