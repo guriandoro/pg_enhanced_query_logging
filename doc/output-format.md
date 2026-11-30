@@ -56,6 +56,60 @@ SET timestamp=1772147400;
 SELECT * FROM orders WHERE status = 'pending';
 ```
 
+## Parameters and Plan
+
+With `peql.log_parameter_values = on` and `peql.log_query_plan = on`, the
+bind parameter values and the `EXPLAIN ANALYZE` output are written in the
+entry's header, after all other `#` lines and just before `SET timestamp=`:
+
+```
+# Time: 2026-02-27T14:30:00.123456
+# User@Host: alice[alice] @ 192.168.1.10 []
+# Query_time: 0.523411  Lock_time: 0.000000  Rows_sent: 42  Rows_examined: 15000
+# Parameters: $1 = 'pending', $2 = NULL
+# Plan:
+# explain: Seq Scan on orders  (cost=0.00..1350.00 rows=512 width=48) (actual time=0.015..0.890 rows=42 loops=1)
+# explain:   Filter: (status = $1)
+SET timestamp=1772147400;
+SELECT * FROM orders WHERE status = $1 OR note = $2;
+```
+
+- `# Plan:` opens the plan. Each line of the EXPLAIN output, in any
+  `peql.log_query_plan_format`, follows as a `# explain: ` line. This is the
+  prefix MariaDB uses for EXPLAIN in its slow log: pt-query-digest ignores
+  these lines (the lowercase name is not a `# Key: Value` field), and PMM's
+  slow-log parser skips them. If EXPLAIN fails, the plan is
+  `# explain: <unavailable>`.
+- Nothing follows the statement, so a plan or a parameter value can no
+  longer be read as the header of the next entry.
+
+> **Changed in this version.** Earlier versions wrote `# Parameters:` and
+> `# Plan:` *after* the statement (after `query;`), and each plan line was
+> prefixed with just `# `. Now both are in the header, before
+> `SET timestamp=`, and plan lines are prefixed with `# explain: `. Scripts
+> that read the old layout (for example, ones that look for the plan after
+> the query text, or that strip a leading `# ` from plan lines) must be
+> updated.
+
+## Escaping of User-Controlled Text
+
+pt-query-digest and PMM parse the log line by line: a `# Key: value` line is
+a header field, `;` + newline + `#` ends an entry, and in PMM any line that
+starts with `#`, whitespace and an uppercase letter starts a new entry. So
+that a user can't forge, split or hide entries through names, values or
+statement text, PEQL escapes them:
+
+| Where | What is escaped |
+|-------|-----------------|
+| All of the below | `\` as `\\`; newline, carriage return and tab as `\n`, `\r`, `\t`; other control characters and DEL as `\xNN`. Bytes >= 0x80 (UTF-8) are kept. |
+| Identifiers: the user in `User@Host`, the database and schema in `Schema`, the schema and table names in `Table_io` | Also space, `[`, `]` and `:` as `\x20`, `\x5b`, `\x5d`, `\x3a`. Each name is a single token. For example, the role `postgres[x` is logged as `postgres\x5bx[postgres\x5bx]`. |
+| The client host in `User@Host` | Also space as `\x20`. `[local]` and IPv6 addresses are kept. |
+| `Parameters` values | Single quotes are doubled (`''`); `#` as `\x23`; a space right after `:` as `\x20` (so a value can't hold `Key: value`; `10:00:00` is kept). |
+| `# explain:` plan lines | `#` as `\x23`; a `;` at the end of a line as `\x3b`. A newline inside a string literal in a text-format plan starts another `# explain: ` line. |
+| Statement text | Kept byte for byte, except that a line starting with `#` gets one leading space (`" # ..."`). Single-line statements are never changed, so pt-query-digest fingerprints are the same as before. |
+
+Ordinary names (lowercase letters, digits, `_`) are never changed.
+
 ## Field Reference
 
 | Field | Source | Verbosity | Description |
@@ -105,6 +159,8 @@ SELECT * FROM orders WHERE status = 'pending';
 | `Log_slow_rate_limit_always_log_duration` | GUC | all (when sampling) | Duration threshold (ms) that bypasses the rate limiter (`-1` = disabled) |
 | `Log_slow_rate_auto_max_queries` | GUC | all (when adaptive) | Configured max queries/second cluster-wide |
 | `Log_slow_rate_auto_max_bytes` | GUC | all (when adaptive) | Configured max bytes/second cluster-wide |
+| `Parameters` | Bind parameters | all (when `peql.log_parameter_values = on`) | Bind parameter values, escaped (see above) |
+| `Plan` | `EXPLAIN ANALYZE` | all (when `peql.log_query_plan = on`) | Opens the plan; followed by `# explain: ` lines |
 
 ## Key Naming Conventions
 

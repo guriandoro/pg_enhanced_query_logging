@@ -52,3 +52,35 @@ diff before.txt after.txt
 ## Sampled Data
 
 When `peql.rate_limit > 1`, each log entry includes `Log_slow_rate_type`, `Log_slow_rate_limit`, and `Log_slow_rate_limit_always_log_duration` metadata. pt-query-digest can use this to extrapolate totals from sampled data.
+
+## Parameters and Plan Lines
+
+`# Parameters:` and the plan (`# Plan:` followed by `# explain: ` lines) are
+written in the entry's header, before `SET timestamp=` and the statement.
+pt-query-digest ignores the `# explain: ` lines, the same way it ignores
+MariaDB's EXPLAIN lines, so a plan never turns into event attributes. The
+`# Parameters:` line shows up as a `Parameters` string attribute on its own
+event.
+
+> **Changed in this version.** Earlier versions wrote these lines *after*
+> the statement. pt-query-digest then read them as the start of the next
+> entry: plan lines such as `Filter: ...` or `Buckets: ...` became
+> attributes of the following event, and a crafted plan or parameter value
+> could set its time or user. If you have reports built from logs written
+> by an older version with `peql.log_query_plan` or
+> `peql.log_parameter_values` on, the attributes of the event after each
+> plan or parameter line may be wrong.
+
+## Escaped Names
+
+User, database, schema and table names that contain a space, `[`, `]`, `:`
+or control characters are escaped (for example `\x20`, `\x5b`), so the
+`user` and `db` values that pt-query-digest reports show the escaped form,
+for example `postgres\x5bx`. Filter on that form:
+
+```bash
+pt-query-digest --type slowlog --filter '$event->{user} eq "postgres\\x5bx"' /path/to/peql-slow.log
+```
+
+See [Output Format](output-format.md#escaping-of-user-controlled-text) for
+all the rules.

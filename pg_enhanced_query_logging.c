@@ -455,6 +455,15 @@ static void peql_append_params(StringInfo buf, ParamListInfo params);
 /* Common header formatting (Time, User@Host, timestamp computation). */
 static pg_time_t peql_format_header(StringInfo buf, double duration_ms);
 
+/* Escaping of user-controlled text written into the log. */
+#define PEQL_ESC_IDENT	0x01	/* identifier: also space, [, ], : */
+#define PEQL_ESC_PARAM	0x02	/* quoted value: also ' and ": " */
+#define PEQL_ESC_HASH	0x04	/* also '#' */
+#define PEQL_ESC_SPACE	0x08	/* also space (host names) */
+static void peql_append_escaped(StringInfo buf, const char *str, int flags);
+static void peql_append_query_text(StringInfo buf, const char *text);
+static void peql_append_plan_lines(StringInfo buf, const char *plan);
+
 /* SQL-callable functions. */
 PG_FUNCTION_INFO_V1(pg_enhanced_query_logging_reset);
 PG_FUNCTION_INFO_V1(pg_enhanced_query_logging_stats);
@@ -1390,8 +1399,9 @@ peql_write_txn_log_entry(void)
 				db = MyProcPort->database_name;
 			if (db == NULL) db = "";
 
-			appendStringInfo(&buf, "# Thread_id: %d  Schema: %s  Statements: %d\n",
-							 MyProcPid, db,
+			appendStringInfo(&buf, "# Thread_id: %d  Schema: ", MyProcPid);
+			peql_append_escaped(&buf, db, PEQL_ESC_IDENT);
+			appendStringInfo(&buf, "  Statements: %d\n",
 							 peql_txn_accum.statement_count);
 		}
 
@@ -1408,7 +1418,7 @@ peql_write_txn_log_entry(void)
 						 lround(peql_txn_accum.total_duration_ms / 1000.0));
 
 		if (peql_txn_accum.query_texts.data)
-			appendStringInfoString(&buf, peql_txn_accum.query_texts.data);
+			peql_append_query_text(&buf, peql_txn_accum.query_texts.data);
 		if (buf.len > 0 && buf.data[buf.len - 1] != '\n')
 			appendStringInfoChar(&buf, '\n');
 
@@ -2090,6 +2100,175 @@ peql_collect_plan_metrics(QueryDesc *queryDesc, PeqlPlanMetrics *metrics)
 
 /*
  * ──────────────────────────────────────────────────────────────────────────
+ * Log escaping helpers
+ *
+ * The log is parsed line by line by pt-query-digest and PMM, which treat
+ * "# Word: value" lines as header fields and ";\n#" (pt-query-digest) or
+ * any "#<space><Uppercase>" line (PMM) as the start of a new entry.  Every
+ * user-controlled string that goes into the log passes through one of the
+ * helpers below so that it cannot add a line, a field, or an entry.
+ * ──────────────────────────────────────────────────────────────────────────
+ */
+
+/*
+ * Append one byte, escaped.  Backslash, control characters and DEL are
+ * always escaped (\\, \n, \r, \t, \xNN); bytes >= 0x80 (UTF-8) are kept.
+ *
+ * PEQL_ESC_IDENT additionally escapes space, '[', ']' and ':' as \xNN, so
+ * that a name is a single token that cannot end a field (User@Host, Schema,
+ * Table_io) or look like "Word: value".
+ *
+ * PEQL_ESC_SPACE additionally escapes space only.  It is used for the
+ * client host, which is not user-controlled but must stay one token; it
+ * keeps "[local]" and IPv6 addresses readable.
+ *
+ * PEQL_ESC_PARAM additionally doubles single quotes and escapes a space
+ * that directly follows ':' as \x20, so that a quoted value cannot contain
+ * "Word: value".
+ *
+ * PEQL_ESC_HASH additionally escapes '#' as \x23, so that free text cannot
+ * contain "# User@Host:" or any other "# Word:" anywhere in the line.
+ *
+ * "prev" is the previous unescaped byte of the same string, or '\0'.
+ */
+static void
+peql_append_escaped_char(StringInfo buf, unsigned char c, unsigned char prev,
+						 int flags)
+{
+	switch (c)
+	{
+		case '\\':
+			appendStringInfoString(buf, "\\\\");
+			return;
+		case '\n':
+			appendStringInfoString(buf, "\\n");
+			return;
+		case '\r':
+			appendStringInfoString(buf, "\\r");
+			return;
+		case '\t':
+			appendStringInfoString(buf, "\\t");
+			return;
+		default:
+			break;
+	}
+
+	if (c < 0x20 || c == 0x7f)
+	{
+		appendStringInfo(buf, "\\x%02x", c);
+		return;
+	}
+
+	if (((flags & (PEQL_ESC_IDENT | PEQL_ESC_SPACE)) && c == ' ') ||
+		((flags & PEQL_ESC_IDENT) && (c == '[' || c == ']' || c == ':')))
+	{
+		appendStringInfo(buf, "\\x%02x", c);
+		return;
+	}
+
+	if (flags & PEQL_ESC_PARAM)
+	{
+		if (c == '\'')
+		{
+			appendStringInfoString(buf, "''");
+			return;
+		}
+		if (c == ' ' && prev == ':')
+		{
+			appendStringInfo(buf, "\\x%02x", c);
+			return;
+		}
+	}
+
+	if ((flags & PEQL_ESC_HASH) && c == '#')
+	{
+		appendStringInfo(buf, "\\x%02x", c);
+		return;
+	}
+
+	appendStringInfoChar(buf, (char) c);
+}
+
+/*
+ * Append a NUL-terminated string with peql_append_escaped_char().
+ */
+static void
+peql_append_escaped(StringInfo buf, const char *str, int flags)
+{
+	unsigned char prev = '\0';
+
+	for (const unsigned char *p = (const unsigned char *) str; *p; p++)
+	{
+		peql_append_escaped_char(buf, *p, prev, flags);
+		prev = *p;
+	}
+}
+
+/*
+ * Append statement text.  The text is kept as is, except that a line that
+ * starts with '#' gets one leading space.  That way no line of the
+ * statement can be taken for a header line, and ";\n#" never occurs
+ * inside it.  Single-line statements and statements with no line starting
+ * with '#' are written byte for byte, so their fingerprints don't change.
+ */
+static void
+peql_append_query_text(StringInfo buf, const char *text)
+{
+	const char *p = text;
+
+	for (;;)
+	{
+		const char *nl;
+
+		if (*p == '#')
+			appendStringInfoChar(buf, ' ');
+
+		nl = strchr(p, '\n');
+		if (nl == NULL)
+		{
+			appendStringInfoString(buf, p);
+			break;
+		}
+		appendBinaryStringInfo(buf, p, (int) (nl - p) + 1);
+		p = nl + 1;
+	}
+}
+
+/*
+ * Append EXPLAIN output as "# explain: <line>" header lines (the MariaDB
+ * convention: pt-query-digest ignores them because of the lowercase name,
+ * PMM skips them explicitly).  Line breaks in the plan start a new
+ * "# explain: " line; within a line, control characters, backslash and '#'
+ * are escaped (PEQL_ESC_HASH).  A ';' at the end of a line is written as
+ * \x3b so the plan cannot form ";\n#".
+ */
+static void
+peql_append_plan_lines(StringInfo buf, const char *plan)
+{
+	unsigned char prev = '\0';
+
+	appendStringInfoString(buf, "# explain: ");
+	for (const unsigned char *p = (const unsigned char *) plan; *p; p++)
+	{
+		unsigned char c = *p;
+
+		if (c == '\n')
+		{
+			appendStringInfoString(buf, "\n# explain: ");
+			prev = '\0';
+			continue;
+		}
+		if (c == ';' && (p[1] == '\n' || p[1] == '\0'))
+			appendStringInfoString(buf, "\\x3b");
+		else
+			peql_append_escaped_char(buf, c, prev, PEQL_ESC_HASH);
+		prev = c;
+	}
+	appendStringInfoChar(buf, '\n');
+}
+
+/*
+ * ──────────────────────────────────────────────────────────────────────────
  * Common header formatter
  *
  * Emits the # Time: and # User@Host: lines shared by both query and
@@ -2143,7 +2322,13 @@ peql_format_header(StringInfo buf, double duration_ms)
 	}
 
 	appendStringInfo(buf, "# Time: %s\n", timebuf);
-	appendStringInfo(buf, "# User@Host: %s[%s] @ %s []\n", user, user, host);
+	appendStringInfoString(buf, "# User@Host: ");
+	peql_append_escaped(buf, user, PEQL_ESC_IDENT);
+	appendStringInfoChar(buf, '[');
+	peql_append_escaped(buf, user, PEQL_ESC_IDENT);
+	appendStringInfoString(buf, "] @ ");
+	peql_append_escaped(buf, host, PEQL_ESC_SPACE);
+	appendStringInfoString(buf, " []\n");
 
 	return stamp_time;
 }
@@ -2232,12 +2417,14 @@ peql_format_entry(StringInfo buf, QueryDesc *queryDesc, double duration_ms)
 		}
 		PG_END_TRY();
 
+		appendStringInfo(buf, "# Thread_id: %d  Schema: ", MyProcPid);
+		peql_append_escaped(buf, db, PEQL_ESC_IDENT);
 		if (schema_name)
-			appendStringInfo(buf, "# Thread_id: %d  Schema: %s.%s  Last_errno: 0  Killed: 0\n",
-							 MyProcPid, db, schema_name);
-		else
-			appendStringInfo(buf, "# Thread_id: %d  Schema: %s  Last_errno: 0  Killed: 0\n",
-							 MyProcPid, db);
+		{
+			appendStringInfoChar(buf, '.');
+			peql_append_escaped(buf, schema_name, PEQL_ESC_IDENT);
+		}
+		appendStringInfoString(buf, "  Last_errno: 0  Killed: 0\n");
 
 		if (queryDesc->planstate && queryDesc->planstate->plan)
 		{
@@ -2455,9 +2642,12 @@ peql_format_entry(StringInfo buf, QueryDesc *queryDesc, double duration_ms)
 
 				if (relname)
 				{
-					appendStringInfo(buf, " %s.%s (hit=" INT64_FORMAT " read=" INT64_FORMAT ")",
-									 nspname ? nspname : "???",
-									 relname,
+					appendStringInfoChar(buf, ' ');
+					peql_append_escaped(buf, nspname ? nspname : "???",
+										PEQL_ESC_IDENT);
+					appendStringInfoChar(buf, '.');
+					peql_append_escaped(buf, relname, PEQL_ESC_IDENT);
+					appendStringInfo(buf, " (hit=" INT64_FORMAT " read=" INT64_FORMAT ")",
 									 plan_metrics.table_io[i].blks_hit,
 									 plan_metrics.table_io[i].blks_read);
 					if (i < n - 1 && i < 4)
@@ -2528,24 +2718,21 @@ peql_format_entry(StringInfo buf, QueryDesc *queryDesc, double duration_ms)
 						 peql_rate_limit_auto_max_bytes);
 	}
 
-	/* ---- SET timestamp line (query start time, not completion time) ---- */
-	appendStringInfo(buf, "SET timestamp=" INT64_FORMAT ";\n",
-					 (int64) stamp_time - lround(duration_ms / 1000.0));
-
-	/* ---- Query text ---- */
-	appendStringInfoString(buf, query_text);
-
-	if (buf->len > 0 && buf->data[buf->len - 1] != ';')
-		appendStringInfoChar(buf, ';');
-	appendStringInfoChar(buf, '\n');
-
-	/* ---- Bind parameter values ---- */
+	/*
+	 * ---- Bind parameter values and EXPLAIN plan ----
+	 *
+	 * These go in the header, before SET timestamp and the statement, so
+	 * that nothing user-controlled follows the statement terminator (a
+	 * parser would read it as the header of the next entry).
+	 */
 	if (peql_log_parameter_values && queryDesc->params)
 		peql_append_params(buf, queryDesc->params);
 
 	/* ---- EXPLAIN plan output (wrapped in PG_TRY for parallel safety) ---- */
 	if (peql_log_query_plan && queryDesc->planstate)
 	{
+		int			plan_start_len = buf->len;
+
 		PG_TRY();
 		{
 			ExplainState *es = NewExplainState();
@@ -2569,22 +2756,30 @@ peql_format_entry(StringInfo buf, QueryDesc *queryDesc, double duration_ms)
 			if (es->str->len > 0 && es->str->data[es->str->len - 1] == '\n')
 				es->str->data[--es->str->len] = '\0';
 
-			appendStringInfoString(buf, "# Plan:\n# ");
-			for (const char *p = es->str->data; *p; p++)
-			{
-				appendStringInfoChar(buf, *p);
-				if (*p == '\n')
-					appendStringInfoString(buf, "# ");
-			}
-			appendStringInfoChar(buf, '\n');
+			appendStringInfoString(buf, "# Plan:\n");
+			peql_append_plan_lines(buf, es->str->data);
 		}
 		PG_CATCH();
 		{
 			FlushErrorState();
-			appendStringInfoString(buf, "# Plan: <unavailable>\n");
+			/* Drop any partial plan output so the header stays well formed. */
+			buf->len = plan_start_len;
+			buf->data[buf->len] = '\0';
+			appendStringInfoString(buf, "# Plan:\n# explain: <unavailable>\n");
 		}
 		PG_END_TRY();
 	}
+
+	/* ---- SET timestamp line (query start time, not completion time) ---- */
+	appendStringInfo(buf, "SET timestamp=" INT64_FORMAT ";\n",
+					 (int64) stamp_time - lround(duration_ms / 1000.0));
+
+	/* ---- Query text ---- */
+	peql_append_query_text(buf, query_text);
+
+	if (buf->len > 0 && buf->data[buf->len - 1] != ';')
+		appendStringInfoChar(buf, ';');
+	appendStringInfoChar(buf, '\n');
 }
 
 /*
@@ -2655,8 +2850,10 @@ peql_flush_to_file(const char *data, int len)
  * ──────────────────────────────────────────────────────────────────────────
  * Parameter value formatter
  *
- * Appends a "# Parameters: $1 = '...', $2 = '...'" line to the log entry.
- * Handles NULL values and uses the datum's text output function.
+ * Appends a "# Parameters: $1 = '...', $2 = '...'" header line to the log
+ * entry.  Handles NULL values and uses the datum's text output function.
+ * Values are escaped with PEQL_ESC_PARAM | PEQL_ESC_HASH, so they stay on
+ * one line and cannot contain "# Word:" or "Word: value".
  * ──────────────────────────────────────────────────────────────────────────
  */
 static void
@@ -2704,27 +2901,7 @@ peql_append_params(StringInfo buf, ParamListInfo params)
 			getTypeOutputInfo(prm->ptype, &typoutput, &typisvarlena);
 			val = OidOutputFunctionCall(typoutput, prm->value);
 			appendStringInfoChar(buf, '\'');
-			for (const char *p = val; *p; p++)
-			{
-				switch (*p)
-				{
-					case '\'':
-						appendStringInfoString(buf, "''");
-						break;
-					case '\n':
-						appendStringInfoString(buf, "\\n");
-						break;
-					case '\r':
-						appendStringInfoString(buf, "\\r");
-						break;
-					case '\\':
-						appendStringInfoString(buf, "\\\\");
-						break;
-					default:
-						appendStringInfoChar(buf, *p);
-						break;
-				}
-			}
+			peql_append_escaped(buf, val, PEQL_ESC_PARAM | PEQL_ESC_HASH);
 			appendStringInfoChar(buf, '\'');
 			pfree(val);
 		}
@@ -2780,12 +2957,14 @@ peql_format_utility_entry(StringInfo buf, const char *queryString,
 		}
 		PG_END_TRY();
 
+		appendStringInfo(buf, "# Thread_id: %d  Schema: ", MyProcPid);
+		peql_append_escaped(buf, db, PEQL_ESC_IDENT);
 		if (schema_name)
-			appendStringInfo(buf, "# Thread_id: %d  Schema: %s.%s  Last_errno: 0  Killed: 0\n",
-							 MyProcPid, db, schema_name);
-		else
-			appendStringInfo(buf, "# Thread_id: %d  Schema: %s  Last_errno: 0  Killed: 0\n",
-							 MyProcPid, db);
+		{
+			appendStringInfoChar(buf, '.');
+			peql_append_escaped(buf, schema_name, PEQL_ESC_IDENT);
+		}
+		appendStringInfoString(buf, "  Last_errno: 0  Killed: 0\n");
 
 		appendStringInfoString(buf, "# Bytes_sent: 0\n");
 
@@ -2819,17 +2998,18 @@ peql_format_utility_entry(StringInfo buf, const char *queryString,
 						 peql_rate_limit_auto_max_bytes);
 	}
 
+	/* Parameters go in the header, before the statement (see above). */
+	if (peql_log_parameter_values && params)
+		peql_append_params(buf, params);
+
 	/* SET timestamp reflects query start time, not completion time. */
 	appendStringInfo(buf, "SET timestamp=" INT64_FORMAT ";\n",
 					 (int64) stamp_time - lround(duration_ms / 1000.0));
-	appendStringInfoString(buf, queryString ? queryString : "");
+	peql_append_query_text(buf, queryString ? queryString : "");
 
 	if (buf->len > 0 && buf->data[buf->len - 1] != ';')
 		appendStringInfoChar(buf, ';');
 	appendStringInfoChar(buf, '\n');
-
-	if (peql_log_parameter_values && params)
-		peql_append_params(buf, params);
 }
 
 /*
