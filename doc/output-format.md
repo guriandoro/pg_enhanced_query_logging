@@ -66,14 +66,27 @@ entry's header, after all other `#` lines and just before `SET timestamp=`:
 # Time: 2026-02-27T14:30:00.123456+01:00
 # User@Host: alice[alice] @ 192.168.1.10 []
 # Query_time: 0.523411  Lock_time: 0.000000  Rows_sent: 42  Rows_examined: 15000
-# Parameters: $1 = 'pending', $2 = NULL
+# explain: Parameters: $1 = 'pending', $2 = NULL, $3 = '2026-01-01 00:00:00+00', $4 = '{"a": 1, "b": "x y"}'
 # Plan:
 # explain: Seq Scan on orders  (cost=0.00..1350.00 rows=512 width=48) (actual time=0.015..0.890 rows=42 loops=1)
-# explain:   Filter: (status = $1)
+# explain:   Filter: ((status = $1) OR (note = $2) OR (created > $3) OR (doc = $4))
 SET timestamp=1772147400;
-SELECT * FROM orders WHERE status = $1 OR note = $2;
+SELECT * FROM orders WHERE status = $1 OR note = $2 OR created > $3 OR doc = $4;
 ```
 
+- All bind parameters are on one line that starts with
+  `# explain: Parameters: `, followed by `$1 = ...`, `$2 = ...`, separated
+  by `, `. Each value is the type's text output in single quotes, or `NULL`.
+  The line starts with `# explain: ` so that slow-log parsers skip it, the
+  same way they skip plan lines: pmm-agent's parser (PMM 3.9 and later) and
+  go-mysql drop any line that starts with `# explain:`, and pt-query-digest
+  ignores it (the lowercase name is not a `# Key: Value` field). So a value
+  can keep its spaces and `:` (timestamps, JSON, free text) without any of
+  its words being read as a metric. Only escaping that keeps the value on
+  one line is applied (see [Escaping](#escaping-of-user-controlled-text)).
+  The parameters line, if any, always comes before `# Plan:`; to read the
+  values, take the first `# explain: Parameters: ` line before `# Plan:`
+  (a plan line can hold any text, including `Parameters:`).
 - `# Plan:` opens the plan. Each line of the EXPLAIN output, in any
   `peql.log_query_plan_format`, follows as a `# explain: ` line. This is the
   prefix MariaDB uses for EXPLAIN in its slow log: pt-query-digest ignores
@@ -90,6 +103,17 @@ SELECT * FROM orders WHERE status = $1 OR note = $2;
 > that read the old layout (for example, ones that look for the plan after
 > the query text, or that strip a leading `# ` from plan lines) must be
 > updated.
+>
+> The bind parameters line now starts with `# explain: Parameters: `
+> instead of `# Parameters: `, and a space after `:` in a value is no
+> longer written as `\x20` (values keep their spaces and colons). pmm-agent
+> read every word of the old `# Parameters:` line as a metric, so a crafted
+> value could change an entry's `Query_time`, database or
+> `Log_slow_rate_limit` in PMM Query Analytics; it skips `# explain:` lines.
+> Scripts and filters that match `^# Parameters:` must match
+> `^# explain: Parameters:` instead, and ones that decode `\x20` in values
+> no longer need to. pt-query-digest no longer shows a `Parameters`
+> attribute.
 >
 > The temp-table flags on the `# Full_scan:` line are now named
 > `Tmp_table` and `Tmp_table_on_disk`, as in the Percona Server slow log,
@@ -150,22 +174,17 @@ text, PEQL escapes them:
 | All of the below | `\` as `\\`; newline, carriage return and tab as `\n`, `\r`, `\t`; other control characters and DEL as `\xNN`. Bytes >= 0x80 (UTF-8) are kept. |
 | Identifiers: the user in `User@Host`, the database and schema in `Schema`, the schema and table names in `Table_io` | Also space, `[`, `]` and `:` as `\x20`, `\x5b`, `\x5d`, `\x3a`. Each name is a single token. For example, the role `postgres[x` is logged as `postgres\x5bx[postgres\x5bx]`. |
 | The client host in `User@Host` | Also space as `\x20`. `[local]` and IPv6 addresses are kept. |
-| `Parameters` values | Single quotes are doubled (`''`); `#` as `\x23`; a space right after `:` as `\x20` (so a value can't hold `Key: value`; `10:00:00` is kept). |
+| Values on the `# explain: Parameters:` line | Single quotes are doubled (`''`); `#` as `\x23`. Spaces, `:` and everything else are kept, so `2026-01-01 00:00:00+00` and `{"a": 1}` are written as they are. |
 | `# explain:` plan lines | `#` as `\x23`; a `;` at the end of a line as `\x3b`. A newline inside a string literal in a text-format plan starts another `# explain: ` line. |
 | Statement text | Kept byte for byte, except that a line a parser would not read as query text gets one leading space (`" # ..."`, `" use x;"`). These are lines that start with `#`, `use ` (any case), `SET timestamp`, `SET insert_id` or `SET last_insert_id`, `Time` or `Tcp` (also `TCP`, `TcP`, ...) followed by whitespace, a line that starts with `/` and ends with `with:` (unless it is the last line), and a line that starts with `/` or an uppercase letter and contains `mysqld, Version`. Other statements are never changed, and the extra space doesn't change pt-query-digest or PMM fingerprints. |
 
 Ordinary names (lowercase letters, digits, `_`) are never changed.
 
-> **Known limitation (PMM).** pmm-agent splits every header line other than
-> `Time` and `User@Host` on spaces and reads each word as a metric: `Key:value`
-> sets metric `Key`, and a bare word sets a metric of that name to 0. A
-> parameter value keeps its spaces, so a value such as
-> `x Query_time:0 Schema:other y` changes that entry's `Query_time` and
-> database in PMM Query Analytics, and `x Log_slow_rate_limit:1000 y`
-> multiplies the counts of every query that pmm-agent aggregates in the same
-> minute. pt-query-digest isn't affected. If PMM reads this log and
-> untrusted input reaches bind parameters, leave
-> `peql.log_parameter_values` off.
+pmm-agent splits every header line other than `Time` and `User@Host` on
+spaces and reads each word as a metric (`Key:value` sets metric `Key`, and
+a bare word sets a metric of that name to 0). That is why identifiers are
+single tokens, and why parameter values, which keep their spaces, go on a
+`# explain: ` line, which pmm-agent skips.
 
 ## Field Reference
 
@@ -216,7 +235,7 @@ Ordinary names (lowercase letters, digits, `_`) are never changed.
 | `Log_slow_rate_limit_always_log_duration` | GUC | all (when sampling) | Duration threshold (ms) that bypasses the rate limiter (`-1` = disabled) |
 | `Log_slow_rate_auto_max_queries` | GUC | all (when adaptive) | Configured max queries/second cluster-wide |
 | `Log_slow_rate_auto_max_bytes` | GUC | all (when adaptive) | Configured max bytes/second cluster-wide |
-| `Parameters` | Bind parameters | all (when `peql.log_parameter_values = on`) | Bind parameter values, escaped (see above) |
+| `Parameters` | Bind parameters | all (when `peql.log_parameter_values = on`) | Bind parameter values on one `# explain: Parameters: ` line, escaped (see above) |
 | `Plan` | `EXPLAIN ANALYZE` | all (when `peql.log_query_plan = on`) | Opens the plan; followed by `# explain: ` lines |
 
 ## Query_id Is Signed

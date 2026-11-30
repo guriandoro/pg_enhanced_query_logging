@@ -458,7 +458,7 @@ static void peql_format_time(char *timebuf, size_t len, TimestampTz now);
 
 /* Escaping of user-controlled text written into the log. */
 #define PEQL_ESC_IDENT	0x01	/* identifier: also space, [, ], : */
-#define PEQL_ESC_PARAM	0x02	/* quoted value: also ' and ": " */
+#define PEQL_ESC_PARAM	0x02	/* quoted value: also ' (doubled) */
 #define PEQL_ESC_HASH	0x04	/* also '#' */
 #define PEQL_ESC_SPACE	0x08	/* also space (host names) */
 static void peql_append_escaped(StringInfo buf, const char *str, int flags);
@@ -2124,18 +2124,14 @@ peql_collect_plan_metrics(QueryDesc *queryDesc, PeqlPlanMetrics *metrics)
  * client host, which is not user-controlled but must stay one token; it
  * keeps "[local]" and IPv6 addresses readable.
  *
- * PEQL_ESC_PARAM additionally doubles single quotes and escapes a space
- * that directly follows ':' as \x20, so that a quoted value cannot contain
- * "Word: value".
+ * PEQL_ESC_PARAM additionally doubles single quotes, so that a value
+ * cannot end its quotes early.
  *
  * PEQL_ESC_HASH additionally escapes '#' as \x23, so that free text cannot
  * contain "# User@Host:" or any other "# Word:" anywhere in the line.
- *
- * "prev" is the previous unescaped byte of the same string, or '\0'.
  */
 static void
-peql_append_escaped_char(StringInfo buf, unsigned char c, unsigned char prev,
-						 int flags)
+peql_append_escaped_char(StringInfo buf, unsigned char c, int flags)
 {
 	switch (c)
 	{
@@ -2168,18 +2164,10 @@ peql_append_escaped_char(StringInfo buf, unsigned char c, unsigned char prev,
 		return;
 	}
 
-	if (flags & PEQL_ESC_PARAM)
+	if ((flags & PEQL_ESC_PARAM) && c == '\'')
 	{
-		if (c == '\'')
-		{
-			appendStringInfoString(buf, "''");
-			return;
-		}
-		if (c == ' ' && prev == ':')
-		{
-			appendStringInfo(buf, "\\x%02x", c);
-			return;
-		}
+		appendStringInfoString(buf, "''");
+		return;
 	}
 
 	if ((flags & PEQL_ESC_HASH) && c == '#')
@@ -2197,13 +2185,8 @@ peql_append_escaped_char(StringInfo buf, unsigned char c, unsigned char prev,
 static void
 peql_append_escaped(StringInfo buf, const char *str, int flags)
 {
-	unsigned char prev = '\0';
-
 	for (const unsigned char *p = (const unsigned char *) str; *p; p++)
-	{
-		peql_append_escaped_char(buf, *p, prev, flags);
-		prev = *p;
-	}
+		peql_append_escaped_char(buf, *p, flags);
 }
 
 static bool
@@ -2329,8 +2312,6 @@ peql_append_query_text(StringInfo buf, const char *text)
 static void
 peql_append_plan_lines(StringInfo buf, const char *plan)
 {
-	unsigned char prev = '\0';
-
 	appendStringInfoString(buf, "# explain: ");
 	for (const unsigned char *p = (const unsigned char *) plan; *p; p++)
 	{
@@ -2339,14 +2320,12 @@ peql_append_plan_lines(StringInfo buf, const char *plan)
 		if (c == '\n')
 		{
 			appendStringInfoString(buf, "\n# explain: ");
-			prev = '\0';
 			continue;
 		}
 		if (c == ';' && (p[1] == '\n' || p[1] == '\0'))
 			appendStringInfoString(buf, "\\x3b");
 		else
-			peql_append_escaped_char(buf, c, prev, PEQL_ESC_HASH);
-		prev = c;
+			peql_append_escaped_char(buf, c, PEQL_ESC_HASH);
 	}
 	appendStringInfoChar(buf, '\n');
 }
@@ -2979,10 +2958,18 @@ peql_flush_to_file(const char *data, int len)
  * ──────────────────────────────────────────────────────────────────────────
  * Parameter value formatter
  *
- * Appends a "# Parameters: $1 = '...', $2 = '...'" header line to the log
- * entry.  Handles NULL values and uses the datum's text output function.
- * Values are escaped with PEQL_ESC_PARAM | PEQL_ESC_HASH, so they stay on
- * one line and cannot contain "# Word:" or "Word: value".
+ * Appends one "# explain: Parameters: $1 = '...', $2 = '...'" header line
+ * to the log entry.  Handles NULL values and uses the datum's text output
+ * function.
+ *
+ * The line starts with "# explain: " (like the plan lines) because some
+ * slow-log parsers read every word of an unknown "# ..." header line as a
+ * metric: pmm-agent's parser and go-mysql skip "# explain:" lines, and
+ * pt-query-digest ignores them because of the lowercase name.  So spaces,
+ * ':' and JSON inside a value can stay readable.  Values are escaped with
+ * PEQL_ESC_PARAM | PEQL_ESC_HASH: they stay on one line (control
+ * characters as \n, \xNN) and cannot contain '#' (pt-query-digest's
+ * User@Host match is not anchored to the start of the line).
  * ──────────────────────────────────────────────────────────────────────────
  */
 static void
@@ -2999,7 +2986,7 @@ peql_append_params(StringInfo buf, ParamListInfo params)
 	if (nparams <= 0)
 		return;
 
-	appendStringInfoString(buf, "# Parameters: ");
+	appendStringInfoString(buf, "# explain: Parameters: ");
 
 	for (i = 0; i < nparams; i++)
 	{

@@ -659,8 +659,10 @@ SQL
 grep "Parameters" $PGDATA/log/peql-slow.log
 ```
 
-**Expected:** a line like `# Parameters: $1 = '42', $2 = 'hello world'`
-appears after the query text.
+**Expected:** a line like
+`# explain: Parameters: $1 = '42', $2 = 'hello world'` appears in the
+entry's header, before `SET timestamp=` and the query text. No line starts
+with `# Parameters:`.
 
 ### 14.2 NULL parameter values
 
@@ -676,7 +678,7 @@ SQL
 grep "Parameters" $PGDATA/log/peql-slow.log
 ```
 
-**Expected:** `# Parameters: $1 = NULL, $2 = NULL`.
+**Expected:** `# explain: Parameters: $1 = NULL, $2 = NULL`.
 
 ### 14.3 Parameters not logged when log_parameter_values = off
 
@@ -843,7 +845,7 @@ grep "Plan_time" $PGDATA/log/peql-slow.log
 | Rate metadata on utility statements    | Rate-limit metadata appears on DDL entries, not just regular queries  |
 | Utility logging (DDL)                  | DDL appears when `peql.log_utility = on`, absent when off             |
 | Nested statement logging               | Inner function statements appear when `peql.log_nested = on`          |
-| Parameter value logging                | `# Parameters:` line present when `peql.log_parameter_values = on`    |
+| Parameter value logging                | `# explain: Parameters:` line present when `peql.log_parameter_values = on` |
 | NULL parameters handled                | NULL params shown as `NULL` not as a crash                            |
 | EXPLAIN plan in text format            | `# Plan:` with EXPLAIN output when `peql.log_query_plan = on`        |
 | EXPLAIN plan in JSON format            | JSON EXPLAIN output with `peql.log_query_plan_format = 'json'`        |

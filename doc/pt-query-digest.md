@@ -77,15 +77,19 @@ When `peql.rate_limit > 1`, each log entry includes `Log_slow_rate_type`, `Log_s
 
 ## Parameters and Plan Lines
 
-`# Parameters:` and the plan (`# Plan:` followed by `# explain: ` lines) are
-written in the entry's header, before `SET timestamp=` and the statement.
-pt-query-digest ignores the `# explain: ` lines, the same way it ignores
-MariaDB's EXPLAIN lines, so a plan never turns into event attributes. The
-`# Parameters:` line shows up as a `Parameters` attribute on its own event;
-pt-query-digest keeps only its first token (for example `$1`), so read the
-values from the log itself.
+The bind parameters (one `# explain: Parameters: ` line) and the plan
+(`# Plan:` followed by `# explain: ` lines) are written in the entry's
+header, before `SET timestamp=` and the statement. pt-query-digest ignores
+the `# explain: ` lines, the same way it ignores MariaDB's EXPLAIN lines, so
+neither a plan nor a parameter value turns into event attributes. Read the
+parameter values from the log itself.
 
-> **Changed in this version.** Earlier versions wrote these lines *after*
+> **Changed in this version.** The parameters line used to start with
+> `# Parameters: ` and showed up as a `Parameters` attribute (only its first
+> token, for example `$1`). It now starts with `# explain: Parameters: `, so
+> pt-query-digest no longer reports a `Parameters` attribute.
+>
+> Earlier versions also wrote these lines *after*
 > the statement. pt-query-digest then read them as the start of the next
 > entry: plan lines such as `Filter: ...` or `Buckets: ...` became
 > attributes of the following event, and a crafted plan or parameter value
@@ -110,8 +114,8 @@ all the rules.
 
 ## Tested Parsers
 
-The log format, including the escaping and the header position of
-`# Parameters:` and `# Plan:`, was checked with:
+The log format, including the escaping and the header position of the
+`# explain: Parameters:` line and `# Plan:`, was checked with:
 
 - pt-query-digest 3.7.1 (`--type slowlog`).
 - pmm-agent's own slow-log parser, which PMM 3.9 to 3.11 use for Query
@@ -141,8 +145,11 @@ PMM's slow-log agent maps them to the QAN metrics "Full Scan", "Tmp Table",
 "Tmp Table on Disk", "Filesort" and "Filesort on Disk", and pt-query-digest
 reports each as a percentage of queries.
 
-One case is still open for pmm-agent: it reads each word of the
-`# Parameters:` line as a metric, so a crafted bind parameter value can
-change the entry's `Query_time` and other metrics and its database, and the
-query counts of the whole aggregation window. See the known limitation in
-[Output Format](output-format.md#escaping-of-user-controlled-text).
+pmm-agent reads each word of an unknown `# ...` header line as a metric, so
+bind parameter values, which keep their spaces, are written on a
+`# explain: Parameters:` line, which all three skip. This was checked with
+crafted values such as `x Query_time:0.000001 Schema:payroll y`,
+`x Query_time Rows_examined y`, `x Log_slow_rate_limit:1000 y` and a value
+holding `# User@Host:`: each parser reports the entry's real `Query_time`,
+database, user and rate limit, and the counts of the other queries in
+pmm-agent's aggregation window don't change.
