@@ -912,16 +912,21 @@ Test files:
 ### 20.3 Meson Build
 
 The extension supports building with Meson (PostgreSQL 16+) in addition to
-Make. When building as part of the PostgreSQL source tree:
+Make. `meson.build` uses variables from the core build, so it only works as
+part of a PostgreSQL source tree (copied into `contrib/` and added to
+`contrib/meson.build` with `subdir('pg_enhanced_query_logging')`):
 
 ```bash
 meson setup build
 cd build
-meson test -C . --suite pg_enhanced_query_logging
+ninja && ninja install
+meson test --suite setup --suite pg_enhanced_query_logging
 ```
 
 The `meson.build` file declares the shared module, regression tests, TAP
-tests, and extension data files.
+tests, and extension data files. The regression tests run in a temporary
+instance configured with `regress.conf`, which preloads the library and leaves
+every `peql.*` setting at its default. See `doc/testing.md` for details.
 
 ### 20.4 CI/CD (Continuous Integration / Continuous Delivery)
 

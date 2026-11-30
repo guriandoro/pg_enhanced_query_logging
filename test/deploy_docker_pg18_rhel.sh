@@ -19,23 +19,29 @@
 #   PEQL_SKIP_PMM_CLIENT
 #                       Skip PMM client setup entirely
 #                       (set to 1/true/yes to skip; not skipped by default)
+#   PEQL_SKIP_PMM_SERVER
+#                       Do not start a PMM server (implies PEQL_SKIP_PMM_CLIENT)
+#                       (set to 1/true/yes to skip; not skipped by default)
+#   PEQL_NAME_PREFIX    Prefix for container, image and network names, so
+#                       several deployments can share a host (default: peql)
 #
 set -euo pipefail
 
-CONTAINER_NAME="peql-pg18-rhel-test"
-IMAGE_NAME="peql-pg18-rhel"
+NAME_PREFIX="${PEQL_NAME_PREFIX:-peql}"
+CONTAINER_NAME="${NAME_PREFIX}-pg18-rhel-test"
+IMAGE_NAME="${NAME_PREFIX}-pg18-rhel"
 PG_PORT="${PEQL_PG_PORT:-15433}"
 PG_PASSWORD="${PEQL_PG_PASSWORD:-peqltest}"
 MEMORY_LIMIT="${PEQL_MEMORY_LIMIT:-50g}"
 DISK_LIMIT="${PEQL_DISK_LIMIT:-200g}"
 
-PMM_CONTAINER="peql-pmm-server"
+PMM_CONTAINER="${NAME_PREFIX}-pmm-server"
 PMM_IMAGE="percona/pmm-server:3"
 PMM_PORT="${PEQL_PMM_PORT:-8444}"
 PMM_PASSWORD="${PEQL_PMM_PASSWORD:-admin}"
-PMM_CLIENT_CONTAINER="peql-pmm-client-rhel"
+PMM_CLIENT_CONTAINER="${NAME_PREFIX}-pmm-client-rhel"
 PMM_CLIENT_IMAGE="percona/pmm-client:3"
-DOCKER_NETWORK="peql-pmm-net"
+DOCKER_NETWORK="${NAME_PREFIX}-pmm-net"
 
 case "${PEQL_PMM_QAN:-}" in
     1|true|yes) PMM_QAN=1 ;;
@@ -45,6 +51,11 @@ esac
 case "${PEQL_SKIP_PMM_CLIENT:-}" in
     1|true|yes) SKIP_PMM_CLIENT=1 ;;
     *)          SKIP_PMM_CLIENT=0 ;;
+esac
+
+case "${PEQL_SKIP_PMM_SERVER:-}" in
+    1|true|yes) SKIP_PMM_SERVER=1; SKIP_PMM_CLIENT=1 ;;
+    *)          SKIP_PMM_SERVER=0 ;;
 esac
 
 # --- helpers ----------------------------------------------------------------
@@ -66,6 +77,40 @@ wait_for_pg() {
         fi
         sleep 1
     done
+}
+
+# Fail unless pg_enhanced_query_logging is in shared_preload_libraries.
+check_preload() {
+    local libs
+    libs=$(docker exec "$CONTAINER_NAME" psql -U postgres -tAc "SHOW shared_preload_libraries;")
+    case ",${libs// /}," in
+        *,pg_enhanced_query_logging,*)
+            ok "shared_preload_libraries = '$libs'" ;;
+        *)
+            fail "pg_enhanced_query_logging is not preloaded (shared_preload_libraries = '$libs')" ;;
+    esac
+}
+
+# Run a marked query and fail unless it shows up in peql-slow.log.
+check_log_entry() {
+    local marker="peql_deploy_check_$$"
+    docker exec "$CONTAINER_NAME" psql -U postgres -c \
+        "SELECT '$marker' AS marker, generate_series(1, 100);" >/dev/null
+    sleep 1
+    docker exec "$CONTAINER_NAME" bash -c '
+        DATA_DIR=$(psql -U postgres -tAc "SHOW data_directory;")
+        LOG_DIR=$(psql -U postgres -tAc "SHOW log_directory;")
+        head -20 "${DATA_DIR}/${LOG_DIR}/peql-slow.log" 2>/dev/null
+    ' || true
+    if docker exec "$CONTAINER_NAME" bash -c '
+        DATA_DIR=$(psql -U postgres -tAc "SHOW data_directory;")
+        LOG_DIR=$(psql -U postgres -tAc "SHOW log_directory;")
+        grep -q "$1" "${DATA_DIR}/${LOG_DIR}/peql-slow.log" 2>/dev/null
+    ' _ "$marker"; then
+        ok "Test query was logged to peql-slow.log"
+    else
+        fail "Test query was not logged to peql-slow.log"
+    fi
 }
 
 wait_for_pmm() {
@@ -128,7 +173,9 @@ ok "Network ready"
 
 # --- PMM server -------------------------------------------------------------
 
-if docker ps --format '{{.Names}}' | grep -qx "$PMM_CONTAINER"; then
+if [ "$SKIP_PMM_SERVER" -eq 1 ]; then
+    info "Skipping PMM server (PEQL_SKIP_PMM_SERVER is set)"
+elif docker ps --format '{{.Names}}' | grep -qx "$PMM_CONTAINER"; then
     info "PMM server container $PMM_CONTAINER is already running — reusing"
 else
     if docker ps -a --format '{{.Names}}' | grep -qx "$PMM_CONTAINER"; then
@@ -194,8 +241,7 @@ docker exec "$CONTAINER_NAME" psql -U postgres -c \
     "CREATE EXTENSION pg_enhanced_query_logging;"
 ok "Extension created"
 
-docker exec "$CONTAINER_NAME" psql -U postgres -c \
-    "SHOW shared_preload_libraries;"
+check_preload
 
 if [ "$PMM_QAN" -eq 1 ]; then
     info "Enabling pg_stat_statements for Query Analytics"
@@ -205,6 +251,7 @@ if [ "$PMM_QAN" -eq 1 ]; then
     '
     docker restart "$CONTAINER_NAME"
     wait_for_pg
+    check_preload
     docker exec "$CONTAINER_NAME" psql -U postgres -c \
         "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;"
     ok "pg_stat_statements enabled"
@@ -213,16 +260,7 @@ fi
 # --- verify logging ---------------------------------------------------------
 
 info "Running a test query to verify logging"
-docker exec "$CONTAINER_NAME" psql -U postgres -c \
-    "SELECT generate_series(1, 100);" >/dev/null
-
-sleep 1
-
-docker exec "$CONTAINER_NAME" bash -c '
-    DATA_DIR=$(psql -U postgres -tAc "SHOW data_directory;")
-    LOG_DIR=$(psql -U postgres -tAc "SHOW log_directory;")
-    cat "${DATA_DIR}/${LOG_DIR}/peql-slow.log" 2>/dev/null | head -20
-' || true
+check_log_entry
 
 # --- PMM client setup -------------------------------------------------------
 
@@ -285,7 +323,9 @@ echo ""
 info "Container $CONTAINER_NAME is running PostgreSQL 18 (Rocky Linux 9) with pg_enhanced_query_logging loaded"
 echo ""
 echo "  Connect:      PGPASSWORD=$PG_PASSWORD psql -h localhost -p $PG_PORT -U postgres"
-echo "  PMM UI:       https://localhost:$PMM_PORT  (admin / $PMM_PASSWORD)"
+if [ "$SKIP_PMM_SERVER" -eq 0 ]; then
+    echo "  PMM UI:       https://localhost:$PMM_PORT  (admin / $PMM_PASSWORD)"
+fi
 if [ "$SKIP_PMM_CLIENT" -eq 0 ]; then
     echo "  PMM client:   docker exec $PMM_CLIENT_CONTAINER pmm-admin status"
 fi

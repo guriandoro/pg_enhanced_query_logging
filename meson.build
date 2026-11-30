@@ -40,7 +40,7 @@ tests += {
       '02_guc',
       '03_filtering',
     ],
-    'regress_args': ['--temp-config', files('pg_enhanced_query_logging.conf')],
+    'regress_args': ['--temp-config', files('regress.conf')],
     'runningcheck': false,
   },
   'tap': {
@@ -55,6 +55,14 @@ tests += {
       't/008_min_duration.pl',
       't/009_session_rate_limit.pl',
       't/010_edge_cases.pl',
+      't/011_transaction_logging.pl',
+      't/012_not_preloaded.pl',
+      't/013_parallel_workers.pl',
+      't/014_nested_state.pl',
+      't/015_query_id_cached_plans.pl',
+      't/016_rows_examined.pl',
+      't/017_log_forging.pl',
+      't/018_instrumentation_options.pl',
     ],
   },
 }

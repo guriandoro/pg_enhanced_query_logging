@@ -65,6 +65,24 @@ peql.rate_limit_auto_max_bytes       = 10485760
 # Wait_events: IO:DataFileRead=12, Client:ClientRead=3
 # Log_slow_rate_type: query  Log_slow_rate_limit: 10  Log_slow_rate_limit_always_log_duration: 5000
 # Log_slow_rate_auto_max_queries: 500  Log_slow_rate_auto_max_bytes: 10485760
+# Parameters: $1 = 'pending', $2 = '2026-01-01 00:00:00+00'
+# Plan:
+# explain: Sort  (cost=1850.23..1850.87 rows=256 width=64) (actual time=1.280..1.283 rows=256 loops=1)
+# explain:   Sort Key: o.total DESC
+# explain:   Sort Method: top-N heapsort  Memory: 48kB
+# explain:   Buffers: shared hit=4096 read=312
+# explain:   ->  Hash Join  (cost=420.00..1842.50 rows=512 width=64) (actual time=0.310..1.195 rows=512 loops=1)
+# explain:         Hash Cond: (o.customer_id = c.id)
+# explain:         Buffers: shared hit=4096 read=312
+# explain:         ->  Seq Scan on orders o  (cost=0.00..1350.00 rows=512 width=48) (actual time=0.015..0.890 rows=512 loops=1)
+# explain:               Filter: ((status = 'pending'::text) AND (created_at > '2026-01-01 00:00:00+00'::timestamp with time zone))
+# explain:               Rows Removed by Filter: 87000
+# explain:               Buffers: shared hit=3800 read=280
+# explain:         ->  Hash  (cost=270.00..270.00 rows=12000 width=20) (actual time=0.290..0.290 rows=12000 loops=1)
+# explain:               Buckets: 16384  Batches: 1  Memory Usage: 640kB
+# explain:               Buffers: shared hit=296 read=32
+# explain:               ->  Seq Scan on customers c  (cost=0.00..270.00 rows=12000 width=20) (actual time=0.005..0.150 rows=12000 loops=1)
+# explain:                     Buffers: shared hit=296 read=32
 SET timestamp=1741680931;
 SELECT o.id, o.total, c.name
   FROM orders o
@@ -73,24 +91,6 @@ SELECT o.id, o.total, c.name
    AND o.created_at > $2
  ORDER BY o.total DESC
  LIMIT 256;
-# Parameters: $1 = 'pending', $2 = '2026-01-01 00:00:00+00'
-# Plan:
-# Sort  (cost=1850.23..1850.87 rows=256 width=64) (actual time=1.280..1.283 rows=256 loops=1)
-#   Sort Key: o.total DESC
-#   Sort Method: top-N heapsort  Memory: 48kB
-#   Buffers: shared hit=4096 read=312
-#   ->  Hash Join  (cost=420.00..1842.50 rows=512 width=64) (actual time=0.310..1.195 rows=512 loops=1)
-#         Hash Cond: (o.customer_id = c.id)
-#         Buffers: shared hit=4096 read=312
-#         ->  Seq Scan on orders o  (cost=0.00..1350.00 rows=512 width=48) (actual time=0.015..0.890 rows=512 loops=1)
-#               Filter: ((status = 'pending'::text) AND (created_at > '2026-01-01 00:00:00+00'::timestamp with time zone))
-#               Rows Removed by Filter: 87000
-#               Buffers: shared hit=3800 read=280
-#         ->  Hash  (cost=270.00..270.00 rows=12000 width=20) (actual time=0.290..0.290 rows=12000 loops=1)
-#               Buckets: 16384  Batches: 1  Memory Usage: 640kB
-#               Buffers: shared hit=296 read=32
-#               ->  Seq Scan on customers c  (cost=0.00..270.00 rows=12000 width=20) (actual time=0.005..0.150 rows=12000 loops=1)
-#                     Buffers: shared hit=296 read=32
 ```
 
 ## Section-by-Section Breakdown
@@ -177,7 +177,7 @@ Requires: **`peql.log_verbosity = 'full'`** and **`peql.track_wal = on`** (defau
 # Plan_time: 0.003210
 ```
 
-Wall-clock time spent in the planner, measured separately from execution via a planner hook. Useful for identifying queries where planning dominates total latency (e.g., complex joins, many partitions).
+Wall-clock time spent in the planner, measured separately from execution via a planner hook. Useful for identifying queries where planning dominates total latency (e.g., complex joins, many partitions). An execution that reuses a cached plan (for example a prepared statement with a generic plan) did no planning, so it has no `Plan_time` line.
 
 Requires: **`peql.log_verbosity = 'full'`** and **`peql.track_planning = on`**.
 
@@ -287,7 +287,9 @@ SELECT o.id, o.total, c.name
 ```
 
 - **SET timestamp** -- Unix epoch of the query's *start* time (not completion time). This is the standard MySQL slow log convention that pt-query-digest uses for time-window analysis.
-- **Query text** -- The full SQL statement. Parameterized queries show `$1`, `$2`, etc. as placeholders; the actual values appear in the `# Parameters:` line below when `peql.log_parameter_values` is enabled.
+- **Query text** -- The full SQL statement. Parameterized queries show `$1`, `$2`, etc. as placeholders; the actual values appear in the `# Parameters:` line above when `peql.log_parameter_values` is enabled.
+
+Statement text is written as is, except that a line starting with `#` gets one leading space, so it can't be read as a header line (see [Output Format](output-format.md#escaping-of-user-controlled-text)).
 
 These lines appear at **all** verbosity levels.
 
@@ -297,7 +299,9 @@ These lines appear at **all** verbosity levels.
 # Parameters: $1 = 'pending', $2 = '2026-01-01 00:00:00+00'
 ```
 
-The actual values bound to the query's parameter placeholders. Values are single-quoted, with internal single quotes escaped as `''` and special characters (`\n`, `\r`, `\\`) escaped. `NULL` values are shown unquoted.
+The actual values bound to the query's parameter placeholders. Values are single-quoted, with internal single quotes escaped as `''`, control characters escaped (`\n`, `\r`, `\t`, `\xNN`), `\` as `\\`, `#` as `\x23`, and a space right after `:` as `\x20`, so a value always stays on one line and can't look like a header field. `NULL` values are shown unquoted.
+
+This line is part of the header: it comes after the other `#` lines and before `SET timestamp=` and the statement.
 
 Requires: **`peql.log_parameter_values = on`**.
 
@@ -305,15 +309,15 @@ Requires: **`peql.log_parameter_values = on`**.
 
 ```
 # Plan:
-# Sort  (cost=1850.23..1850.87 rows=256 width=64) (actual time=1.280..1.283 rows=256 loops=1)
-#   Sort Key: o.total DESC
-#   Sort Method: top-N heapsort  Memory: 48kB
-#   Buffers: shared hit=4096 read=312
-#   ->  Hash Join  (cost=420.00..1842.50 rows=512 width=64) (actual time=0.310..1.195 rows=512 loops=1)
-#         ...
+# explain: Sort  (cost=1850.23..1850.87 rows=256 width=64) (actual time=1.280..1.283 rows=256 loops=1)
+# explain:   Sort Key: o.total DESC
+# explain:   Sort Method: top-N heapsort  Memory: 48kB
+# explain:   Buffers: shared hit=4096 read=312
+# explain:   ->  Hash Join  (cost=420.00..1842.50 rows=512 width=64) (actual time=0.310..1.195 rows=512 loops=1)
+# explain:         ...
 ```
 
-The full `EXPLAIN ANALYZE` output from the just-completed execution, prefixed with `# ` on every line so it doesn't interfere with pt-query-digest parsing. The plan includes:
+The full `EXPLAIN ANALYZE` output from the just-completed execution. It is part of the header, after `# Parameters:` and before `SET timestamp=`. Every plan line is prefixed with `# explain: ` (the prefix MariaDB uses for EXPLAIN in its slow log), which pt-query-digest ignores and PMM skips, so the plan never becomes event attributes. In plan lines `#` is written as `\x23` and a `;` at the end of a line as `\x3b`. The plan includes:
 
 - **Actual rows and timing** per node (`es->analyze = true`, `es->timing = true`).
 - **Buffer counts** per node when verbosity is `full` (`es->buffers = true`).

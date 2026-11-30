@@ -150,7 +150,7 @@ Three tests in `sql/` validate core SQL behavior:
 
 Expected output files live in `expected/`. A failing test produces `regression.diffs` with the mismatch.
 
-**Note:** The `02_guc` test checks GUC default values via `SHOW`. It expects the server to be running with default `peql.*` settings. If you have customized `peql.*` values in `postgresql.conf` (e.g., `peql.log_min_duration = 0`), the test will fail because the `SHOW` output won't match the expected defaults. Run `installcheck` against a server with no custom `peql.*` configuration, or use the TAP tests which spin up their own isolated instances.
+**Note:** `installcheck` runs the SQL tests against your existing server, so that server must have the same settings as `regress.conf`: `shared_preload_libraries = 'pg_enhanced_query_logging'` and no `peql.*` settings. The `02_guc` test checks GUC default values via `SHOW`; if you have customized `peql.*` values in `postgresql.conf` (e.g., `peql.log_min_duration = 0`), the `SHOW` output won't match the expected defaults. Without the preload, `01_basic` and `02_guc` fail. When pg_regress starts its own temporary instance (Meson, or `make check` in a PostgreSQL source tree), it uses `regress.conf` as `--temp-config`. The TAP tests spin up their own isolated instances.
 
 ## TAP Tests
 
@@ -171,9 +171,9 @@ Eighteen Perl TAP tests in `t/` verify actual log output using `PostgreSQL::Test
 | `011_transaction_logging` | `peql.log_transaction` entries for DML and SELECT blocks, accumulator memory lifetime |
 | `012_not_preloaded` | Library loaded without `shared_preload_libraries`: no crash, stats/reset raise an error |
 | `013_parallel_workers` | Parallel queries are logged once, by the leader, with complete row and buffer counts |
-| `014_nested_state` | Outer query's Query_id, Plan_time and wait events around nested statements (known bugs, TODO) |
-| `015_query_id_cached_plans` | Query_id and Plan_time on cached-plan executions and after errors (known bugs, TODO; extended-protocol parts need psql 18) |
-| `016_rows_examined` | Rows_examined counts rows removed by filters (known bug, TODO) |
+| `014_nested_state` | Outer query's Query_id, Plan_time and wait events around nested statements, including a nested statement that fails inside an `EXCEPTION` block |
+| `015_query_id_cached_plans` | Query_id and Plan_time on cached-plan executions and after errors (extended-protocol parts need psql 18) |
+| `016_rows_examined` | Rows_examined counts rows removed by scan filters (seq, index, parallel), but not join-filter rows |
 | `017_log_forging` | Entries forged through query text, plans, parameters and identifiers, checked with pt-query-digest if available (known bugs, TODO) |
 | `018_instrumentation_options` | Fields fed by per-node instrumentation (Rows_examined, buffers, plan timing) are still populated at each verbosity level, with and without `peql.log_query_plan` |
 
@@ -181,13 +181,28 @@ Tests marked "known bugs, TODO" wrap the failing assertions in Test::More `TODO`
 
 ## Meson Build
 
-The extension includes a `meson.build` for compatibility with PostgreSQL's Meson build system (PG 16+). When building as part of the PostgreSQL source tree:
+The extension includes a `meson.build` for PostgreSQL's Meson build system
+(PG 16+). It uses variables defined by the core build (`contrib_mod_args`,
+`tests`), so it only works inside a PostgreSQL source tree, not standalone:
 
 ```bash
-meson setup build
+# In a PostgreSQL source tree, matching your target version
+cp -R /path/to/pg_enhanced_query_logging contrib/
+echo "subdir('pg_enhanced_query_logging')" >> contrib/meson.build
+meson setup build --prefix=/path/to/pg-install
 cd build
-meson test --suite pg_enhanced_query_logging
+ninja && ninja install
+meson test --suite setup --suite pg_enhanced_query_logging
 ```
+
+`meson test` runs the SQL regression tests in a temporary instance configured
+with `regress.conf` (preloads the library, default `peql.*` settings), plus the
+TAP tests listed in `meson.build`. On macOS, run `ninja install` before
+`meson test`: System Integrity Protection strips `DYLD_LIBRARY_PATH` when
+pg_regress starts `psql` through `/bin/sh`, so the binaries need `libpq` at the
+install prefix.
+
+CI does not build with Meson; the PGXS build is the primary path.
 
 ## CI/CD (Continuous Integration / Continuous Delivery)
 

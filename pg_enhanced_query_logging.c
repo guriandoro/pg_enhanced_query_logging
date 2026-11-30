@@ -238,10 +238,14 @@ static PeqlSharedState *peql_shared = NULL;
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 
-/* ---------- Per-query planning time (set by planner hook) ---------------- */
+/*
+ * ---------- Values of the log entry being written ------------------------
+ *
+ * The formatters read these.  They are set just before an entry is written
+ * (from the entry's own QueryDesc / PlannedStmt and per-query state) and
+ * cleared right after, so no value can carry over to another entry.
+ */
 static double peql_current_plan_time_ms = 0.0;
-
-/* ---------- Per-query ID (set by post_parse_analyze hook) --------------- */
 static int64 peql_current_query_id = 0;
 
 /* ---------- Wait event sampling state ----------------------------------- */
@@ -254,10 +258,52 @@ typedef struct PeqlWaitEventSample
 	int		count;
 } PeqlWaitEventSample;
 
+/* Wait event histogram of the log entry being written. */
 static PeqlWaitEventSample peql_wait_samples[PEQL_MAX_WAIT_EVENTS];
 static int peql_wait_sample_count = 0;
-static bool peql_wait_sampling_active = false;
 static TimeoutId peql_wait_timeout_id = MAX_TIMEOUTS;
+
+/*
+ * ---------- Per-query state ----------------------------------------------
+ *
+ * Each query that will be logged (peql_active() at ExecutorStart) gets a
+ * slot on this stack, keyed by its QueryDesc.  Nested statements that are
+ * logged on their own (peql.log_nested) push their own slot, so they never
+ * disturb the state of the query that is running them, and an interleaved
+ * cursor keeps its own state too.  A wait event sample is added to every
+ * slot that samples: time spent in a nested statement is also time spent
+ * in the outer query.
+ *
+ * A slot is removed in ExecutorEnd, or, when the query fails and
+ * ExecutorEnd never runs, by a reset callback on the executor's memory
+ * context, so a failed query leaves nothing behind.
+ *
+ * The timeout handler reads the stack, so changes to it are made with
+ * peql_qstate_busy set; the handler skips a sample while it is set.
+ */
+#define PEQL_MAX_QUERY_STATES	16
+
+typedef struct PeqlQueryState
+{
+	QueryDesc  *queryDesc;
+	double		plan_time_ms;
+	bool		sample_waits;
+	int			wait_sample_count;
+	PeqlWaitEventSample wait_samples[PEQL_MAX_WAIT_EVENTS];
+} PeqlQueryState;
+
+static PeqlQueryState peql_qstates[PEQL_MAX_QUERY_STATES];
+static volatile int peql_qstate_count = 0;
+static volatile sig_atomic_t peql_qstate_busy = false;
+
+/*
+ * Planning time of the most recent top-level plan, and the PlannedStmt it
+ * belongs to.  ExecutorStart takes the time only for that same PlannedStmt,
+ * and only once, so a plan taken from the plan cache (no planning) never
+ * reports another statement's planning time.
+ */
+static PlannedStmt *peql_planned_stmt = NULL;
+static double peql_planned_stmt_time_ms = 0.0;
 
 /* ---------- Transaction-aware logging accumulator ----------------------- */
 
@@ -327,7 +373,6 @@ static int planner_nesting_level = 0;
 	 (nesting_level == 0 || peql_log_nested) && !IsParallelWorker())
 
 /* Saved previous hook values so we can chain properly. */
-static post_parse_analyze_hook_type prev_post_parse_analyze = NULL;
 static planner_hook_type            prev_planner         = NULL;
 static ExecutorStart_hook_type      prev_ExecutorStart   = NULL;
 static ExecutorRun_hook_type        prev_ExecutorRun     = NULL;
@@ -340,8 +385,6 @@ static void peql_shmem_request(void);
 static void peql_shmem_startup(void);
 
 /* Forward declarations for hook functions. */
-static void peql_post_parse_analyze(ParseState *pstate, Query *query,
-									JumbleState *jstate);
 static PlannedStmt *peql_planner(Query *parse, const char *query_string,
 								 int cursorOptions,
 								 ParamListInfo boundParams);
@@ -394,9 +437,12 @@ static void peql_collect_plan_metrics(QueryDesc *queryDesc,
 
 /* Wait event sampling. */
 static void peql_wait_event_sample_handler(void);
-static void peql_start_wait_sampling(void);
-static void peql_stop_wait_sampling(void);
 static void peql_format_wait_events(StringInfo buf);
+
+/* Per-query state. */
+static PeqlQueryState *peql_qstate_push(QueryDesc *queryDesc);
+static bool peql_qstate_pop(QueryDesc *queryDesc, PeqlQueryState *out);
+static void peql_qstate_reset_callback(void *arg);
 
 /* Transaction-aware logging. */
 static void peql_xact_callback(XactEvent event, void *arg);
@@ -408,6 +454,15 @@ static void peql_append_params(StringInfo buf, ParamListInfo params);
 
 /* Common header formatting (Time, User@Host, timestamp computation). */
 static pg_time_t peql_format_header(StringInfo buf, double duration_ms);
+
+/* Escaping of user-controlled text written into the log. */
+#define PEQL_ESC_IDENT	0x01	/* identifier: also space, [, ], : */
+#define PEQL_ESC_PARAM	0x02	/* quoted value: also ' and ": " */
+#define PEQL_ESC_HASH	0x04	/* also '#' */
+#define PEQL_ESC_SPACE	0x08	/* also space (host names) */
+static void peql_append_escaped(StringInfo buf, const char *str, int flags);
+static void peql_append_query_text(StringInfo buf, const char *text);
+static void peql_append_plan_lines(StringInfo buf, const char *plan);
 
 /* SQL-callable functions. */
 PG_FUNCTION_INFO_V1(pg_enhanced_query_logging_reset);
@@ -763,10 +818,6 @@ _PG_init(void)
 	prev_shmem_startup_hook = shmem_startup_hook;
 	shmem_startup_hook      = peql_shmem_startup;
 
-	/* ---- Install post_parse_analyze hook (for Query_id capture) ---- */
-	prev_post_parse_analyze  = post_parse_analyze_hook;
-	post_parse_analyze_hook  = peql_post_parse_analyze;
-
 	/* ---- Install planner hook ---- */
 	prev_planner       = planner_hook;
 	planner_hook       = peql_planner;
@@ -797,7 +848,6 @@ _PG_fini(void)
 {
 	shmem_request_hook      = prev_shmem_request_hook;
 	shmem_startup_hook      = prev_shmem_startup_hook;
-	post_parse_analyze_hook = prev_post_parse_analyze;
 	planner_hook        = prev_planner;
 	ExecutorStart_hook  = prev_ExecutorStart;
 	ExecutorRun_hook    = prev_ExecutorRun;
@@ -1096,64 +1146,175 @@ peql_disk_space_ok(void)
 static void
 peql_wait_event_sample_handler(void)
 {
-	uint32 info;
+	uint32	info;
+	int		n;
+	int		q;
+	bool	rearm = false;
 
-	if (!peql_wait_sampling_active || MyProc == NULL)
+	if (MyProc == NULL)
 		return;
 
 	info = MyProc->wait_event_info;
+	n = peql_qstate_count;
 
-	if (info != 0)
+	/* The stack is being changed: skip this sample, but keep sampling. */
+	if (peql_qstate_busy)
 	{
+		enable_timeout_after(peql_wait_timeout_id, 10);
+		return;
+	}
+
+	for (q = 0; q < n; q++)
+	{
+		PeqlQueryState *st = &peql_qstates[q];
 		int		i;
 		bool	found = false;
 
-		for (i = 0; i < peql_wait_sample_count; i++)
+		if (!st->sample_waits)
+			continue;
+		rearm = true;
+
+		if (info == 0)
+			continue;
+
+		for (i = 0; i < st->wait_sample_count; i++)
 		{
-			if (peql_wait_samples[i].wait_event_info == info)
+			if (st->wait_samples[i].wait_event_info == info)
 			{
-				peql_wait_samples[i].count++;
+				st->wait_samples[i].count++;
 				found = true;
 				break;
 			}
 		}
 
-		if (!found && peql_wait_sample_count < PEQL_MAX_WAIT_EVENTS)
+		if (!found && st->wait_sample_count < PEQL_MAX_WAIT_EVENTS)
 		{
-			peql_wait_samples[peql_wait_sample_count].wait_event_info = info;
-			peql_wait_samples[peql_wait_sample_count].count = 1;
-			peql_wait_sample_count++;
+			st->wait_samples[st->wait_sample_count].wait_event_info = info;
+			st->wait_samples[st->wait_sample_count].count = 1;
+			st->wait_sample_count++;
 		}
 	}
 
-	enable_timeout_after(peql_wait_timeout_id, 10);
+	if (rearm)
+		enable_timeout_after(peql_wait_timeout_id, 10);
 }
 
-static void
-peql_start_wait_sampling(void)
+/*
+ * Push a per-query state slot for a query that will be logged.  Takes the
+ * planning time if this PlannedStmt is the one just planned, and starts
+ * wait event sampling when peql.track_wait_events is on.  Returns NULL when
+ * the stack is full; the query is then logged without Plan_time and
+ * Wait_events.
+ */
+static PeqlQueryState *
+peql_qstate_push(QueryDesc *queryDesc)
 {
-	if (!peql_track_wait_events || !peql_active())
-		return;
+	PeqlQueryState *st;
+	MemoryContextCallback *cb;
+	int			n = peql_qstate_count;
 
-	peql_wait_sample_count = 0;
-	memset(peql_wait_samples, 0, sizeof(peql_wait_samples));
-	peql_wait_sampling_active = true;
+	if (n >= PEQL_MAX_QUERY_STATES)
+		return NULL;
 
-	if (peql_wait_timeout_id == MAX_TIMEOUTS)
-		peql_wait_timeout_id = RegisterTimeout(USER_TIMEOUT,
-											   peql_wait_event_sample_handler);
+	/*
+	 * Register the cleanup first: if it fails (out of memory) no slot has
+	 * been taken yet.  The callback is a no-op when ExecutorEnd has already
+	 * removed the slot.
+	 */
+	cb = MemoryContextAlloc(queryDesc->estate->es_query_cxt,
+							sizeof(MemoryContextCallback));
+	cb->func = peql_qstate_reset_callback;
+	cb->arg = queryDesc;
+	MemoryContextRegisterResetCallback(queryDesc->estate->es_query_cxt, cb);
 
-	enable_timeout_after(peql_wait_timeout_id, 10);
+	st = &peql_qstates[n];
+	st->queryDesc = queryDesc;
+	st->plan_time_ms = 0.0;
+	if (peql_planned_stmt != NULL && queryDesc->plannedstmt == peql_planned_stmt)
+	{
+		st->plan_time_ms = peql_planned_stmt_time_ms;
+		peql_planned_stmt = NULL;
+	}
+	st->sample_waits = peql_track_wait_events;
+	st->wait_sample_count = 0;
+
+	/* Publish the filled slot to the timeout handler. */
+	pg_compiler_barrier();
+	peql_qstate_count = n + 1;
+
+	if (st->sample_waits)
+	{
+		if (peql_wait_timeout_id == MAX_TIMEOUTS)
+			peql_wait_timeout_id = RegisterTimeout(USER_TIMEOUT,
+												   peql_wait_event_sample_handler);
+
+		/*
+		 * The timeout may be running already for an outer query.  It may
+		 * also have been cancelled behind our back: error recovery disables
+		 * all timeouts.
+		 */
+		if (!get_timeout_active(peql_wait_timeout_id))
+			enable_timeout_after(peql_wait_timeout_id, 10);
+	}
+
+	return st;
 }
 
-static void
-peql_stop_wait_sampling(void)
+/*
+ * Remove the per-query state slot of queryDesc, copying it to *out when
+ * out is not NULL.  Returns false when the query has no slot.  Stops the
+ * wait event timeout when no remaining slot samples.
+ */
+static bool
+peql_qstate_pop(QueryDesc *queryDesc, PeqlQueryState *out)
 {
-	if (!peql_wait_sampling_active)
-		return;
+	int			n = peql_qstate_count;
+	int			q;
+	bool		still_sampling = false;
 
-	peql_wait_sampling_active = false;
-	disable_timeout(peql_wait_timeout_id, false);
+	for (q = n - 1; q >= 0; q--)
+	{
+		if (peql_qstates[q].queryDesc == queryDesc)
+			break;
+	}
+	if (q < 0)
+		return false;
+
+	peql_qstate_busy = true;
+	pg_compiler_barrier();
+
+	if (out)
+		memcpy(out, &peql_qstates[q], sizeof(PeqlQueryState));
+	if (q < n - 1)
+		memmove(&peql_qstates[q], &peql_qstates[q + 1],
+				(n - 1 - q) * sizeof(PeqlQueryState));
+	n--;
+	peql_qstate_count = n;
+
+	pg_compiler_barrier();
+	peql_qstate_busy = false;
+
+	for (q = 0; q < n; q++)
+	{
+		if (peql_qstates[q].sample_waits)
+			still_sampling = true;
+	}
+	if (!still_sampling && peql_wait_timeout_id != MAX_TIMEOUTS &&
+		get_timeout_active(peql_wait_timeout_id))
+		disable_timeout(peql_wait_timeout_id, false);
+
+	return true;
+}
+
+/*
+ * Reset callback on the executor's per-query memory context.  It runs when
+ * that context goes away; if the query failed, ExecutorEnd never ran and
+ * this is what removes its slot.
+ */
+static void
+peql_qstate_reset_callback(void *arg)
+{
+	peql_qstate_pop((QueryDesc *) arg, NULL);
 }
 
 static void
@@ -1238,8 +1399,9 @@ peql_write_txn_log_entry(void)
 				db = MyProcPort->database_name;
 			if (db == NULL) db = "";
 
-			appendStringInfo(&buf, "# Thread_id: %d  Schema: %s  Statements: %d\n",
-							 MyProcPid, db,
+			appendStringInfo(&buf, "# Thread_id: %d  Schema: ", MyProcPid);
+			peql_append_escaped(&buf, db, PEQL_ESC_IDENT);
+			appendStringInfo(&buf, "  Statements: %d\n",
 							 peql_txn_accum.statement_count);
 		}
 
@@ -1256,7 +1418,7 @@ peql_write_txn_log_entry(void)
 						 lround(peql_txn_accum.total_duration_ms / 1000.0));
 
 		if (peql_txn_accum.query_texts.data)
-			appendStringInfoString(&buf, peql_txn_accum.query_texts.data);
+			peql_append_query_text(&buf, peql_txn_accum.query_texts.data);
 		if (buf.len > 0 && buf.data[buf.len - 1] != '\n')
 			appendStringInfoChar(&buf, '\n');
 
@@ -1280,6 +1442,16 @@ peql_write_txn_log_entry(void)
 static void
 peql_xact_callback(XactEvent event, void *arg)
 {
+	/*
+	 * A plan that was never executed in this transaction (EXPLAIN without
+	 * ANALYZE, an error before execution) is gone by now; forget its time.
+	 */
+	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT ||
+		event == XACT_EVENT_PARALLEL_COMMIT ||
+		event == XACT_EVENT_PARALLEL_ABORT ||
+		event == XACT_EVENT_PREPARE)
+		peql_planned_stmt = NULL;
+
 	if (!peql_txn_accum.active || IsParallelWorker())
 		return;
 
@@ -1295,31 +1467,12 @@ peql_xact_callback(XactEvent event, void *arg)
 
 /*
  * ──────────────────────────────────────────────────────────────────────────
- * Post-parse-analysis hook
- *
- * Captures Query->queryId computed by the core parser (when
- * compute_query_id = on/auto) so we can emit it in the log entry for
- * cross-referencing with pg_stat_statements.
- * ──────────────────────────────────────────────────────────────────────────
- */
-static void
-peql_post_parse_analyze(ParseState *pstate, Query *query,
-						JumbleState *jstate)
-{
-	if (prev_post_parse_analyze)
-		prev_post_parse_analyze(pstate, query, jstate);
-
-	if (peql_enabled && query->queryId != INT64CONST(0))
-		peql_current_query_id = query->queryId;
-}
-
-/*
- * ──────────────────────────────────────────────────────────────────────────
  * Planner hook
  *
  * When peql.track_planning is enabled, wraps the standard planner to
- * measure planning wall-clock time.  The result is stored in a static
- * variable and consumed by ExecutorEnd when writing the log entry.
+ * measure planning wall-clock time.  The time of a top-level plan is kept
+ * together with the PlannedStmt it produced; ExecutorStart hands it to the
+ * per-query state of that PlannedStmt's execution only.
  *
  * The hook is always installed (to avoid needing a restart to toggle
  * peql.track_planning), but it only takes the measurement when the
@@ -1336,6 +1489,9 @@ peql_planner(Query *parse, const char *query_string,
 
 	if (!peql_track_planning || !peql_enabled || peql_log_min_duration < 0)
 	{
+		/* Don't let an earlier plan's time pair up with a later one. */
+		peql_planned_stmt = NULL;
+
 		if (prev_planner)
 			return prev_planner(parse, query_string, cursorOptions,
 								boundParams);
@@ -1365,7 +1521,10 @@ peql_planner(Query *parse, const char *query_string,
 	INSTR_TIME_SET_CURRENT(duration);
 	INSTR_TIME_SUBTRACT(duration, start);
 	if (planner_nesting_level == 0)
-		peql_current_plan_time_ms = INSTR_TIME_GET_MILLISEC(duration);
+	{
+		peql_planned_stmt = result;
+		peql_planned_stmt_time_ms = INSTR_TIME_GET_MILLISEC(duration);
+	}
 
 	return result;
 }
@@ -1428,7 +1587,11 @@ peql_ExecutorStart(QueryDesc *queryDesc, int eflags)
 			MemoryContextSwitchTo(oldcxt);
 		}
 
-		peql_start_wait_sampling();
+		/*
+		 * Per-query state (planning time, wait samples) belongs to this
+		 * QueryDesc alone, so nested statements cannot disturb it.
+		 */
+		peql_qstate_push(queryDesc);
 	}
 }
 
@@ -1565,7 +1728,15 @@ peql_should_log(double duration_ms)
 static void
 peql_ExecutorEnd(QueryDesc *queryDesc)
 {
-	peql_stop_wait_sampling();
+	PeqlQueryState st;
+	bool		have_state;
+
+	/*
+	 * Take this query's own state off the stack, which stops its wait
+	 * sampling.  A nested statement that has no slot leaves the outer
+	 * query's state alone.
+	 */
+	have_state = peql_qstate_pop(queryDesc, &st);
 
 	if (queryDesc->totaltime && peql_active())
 	{
@@ -1619,15 +1790,32 @@ peql_ExecutorEnd(QueryDesc *queryDesc)
 		else if (msec >= peql_log_min_duration)
 		{
 			if (peql_should_log(msec))
+			{
+				/*
+				 * Like pg_stat_statements, take the query id from the
+				 * PlannedStmt: it is there also when the plan comes from
+				 * the plan cache and no parse analysis ran.
+				 */
+				peql_current_query_id = queryDesc->plannedstmt->queryId;
+				peql_current_plan_time_ms = have_state ? st.plan_time_ms : 0.0;
+				peql_wait_sample_count = 0;
+				if (have_state && st.sample_waits)
+				{
+					peql_wait_sample_count = st.wait_sample_count;
+					memcpy(peql_wait_samples, st.wait_samples,
+						   st.wait_sample_count * sizeof(PeqlWaitEventSample));
+				}
+
 				peql_write_log_entry(queryDesc, msec);
+
+				peql_current_query_id = 0;
+				peql_current_plan_time_ms = 0.0;
+				peql_wait_sample_count = 0;
+			}
 			else
 				pg_atomic_fetch_add_u64(&peql_shared->total_queries_skipped, 1);
 		}
 	}
-
-	/* Always reset so per-query state doesn't leak to the next query. */
-	peql_current_plan_time_ms = 0.0;
-	peql_current_query_id = 0;
 
 	/* Chain to previous hook or the standard cleanup. */
 	if (prev_ExecutorEnd)
@@ -1708,7 +1896,11 @@ peql_ProcessUtility(PlannedStmt *pstmt,
 		if (msec >= peql_log_min_duration)
 		{
 			if (peql_should_log(msec))
+			{
+				peql_current_query_id = pstmt->queryId;
 				peql_write_utility_log_entry(queryString, msec, params);
+				peql_current_query_id = 0;
+			}
 			else
 				pg_atomic_fetch_add_u64(&peql_shared->total_queries_skipped, 1);
 		}
@@ -1763,7 +1955,8 @@ peql_resolve_log_path(char *result, size_t resultsize)
  *   - Full_scan: any SeqScan node present
  *   - Filesort / Filesort_on_disk: Sort nodes, and whether they spilled
  *   - Temp_table / Temp_table_on_disk: Material nodes with disk spill
- *   - Rows_examined: sum of ntuples across all scan nodes
+ *   - Rows_examined: rows read by scan nodes, including rows each scan
+ *     rejected with its own quals (see below)
  *
  * The walker uses planstate_tree_walker so it visits every node in the
  * tree, including subplans and append children.
@@ -1779,10 +1972,29 @@ peql_plan_walker(PlanState *planstate, void *context)
 
 	/*
 	 * Accumulate rows only from scan (leaf) nodes that read from storage,
-	 * matching MySQL's Rows_examined semantics.  We read tuplecount (the
-	 * running counter) + ntuples (already-finalised loops) because
-	 * InstrEndLoop has not been called on per-node instrumentation at the
-	 * point we walk the tree -- only queryDesc->totaltime gets finalised.
+	 * matching MySQL's Rows_examined semantics: every row a scan read,
+	 * whether it then passed the scan's quals or not.
+	 *
+	 * Rows the scan returned: tuplecount (the running counter) + ntuples
+	 * (already-finalised loops), because InstrEndLoop has not been called
+	 * on per-node instrumentation at the point we walk the tree -- only
+	 * queryDesc->totaltime gets finalised.
+	 *
+	 * Rows the scan read and then rejected: nfiltered1 (the scan's qual,
+	 * "Rows Removed by Filter") + nfiltered2 (index or bitmap recheck,
+	 * "Rows Removed by Index Recheck").  Both are cumulative across loops
+	 * (InstrEndLoop does not reset them) and are counted whenever the node
+	 * has an Instrumentation struct, so INSTRUMENT_ROWS is enough.  For
+	 * parallel plans, core adds each worker's counters, including
+	 * nfiltered1/2, into the leader's nodes when the Gather shuts down,
+	 * before ExecutorEnd runs.
+	 *
+	 * Only scan nodes are counted, so nothing is counted twice: the rows a
+	 * join or upper node sees were already counted at the scan that read
+	 * them.  On join nodes nfiltered1/2 are rows removed by the join qual
+	 * or other quals, not rows read from a table, so they are ignored.
+	 * BitmapIndexScan children are not counted either: their output is a
+	 * bitmap, and the heap rows are counted at the BitmapHeapScan.
 	 */
 	switch (nodeTag(planstate))
 	{
@@ -1800,7 +2012,9 @@ peql_plan_walker(PlanState *planstate, void *context)
 			if (planstate->instrument)
 			{
 				m->rows_examined += planstate->instrument->ntuples
-								  + planstate->instrument->tuplecount;
+								  + planstate->instrument->tuplecount
+								  + planstate->instrument->nfiltered1
+								  + planstate->instrument->nfiltered2;
 
 				/* Collect per-table I/O when EState is available. */
 				if (m->estate)
@@ -1886,6 +2100,175 @@ peql_collect_plan_metrics(QueryDesc *queryDesc, PeqlPlanMetrics *metrics)
 
 /*
  * ──────────────────────────────────────────────────────────────────────────
+ * Log escaping helpers
+ *
+ * The log is parsed line by line by pt-query-digest and PMM, which treat
+ * "# Word: value" lines as header fields and ";\n#" (pt-query-digest) or
+ * any "#<space><Uppercase>" line (PMM) as the start of a new entry.  Every
+ * user-controlled string that goes into the log passes through one of the
+ * helpers below so that it cannot add a line, a field, or an entry.
+ * ──────────────────────────────────────────────────────────────────────────
+ */
+
+/*
+ * Append one byte, escaped.  Backslash, control characters and DEL are
+ * always escaped (\\, \n, \r, \t, \xNN); bytes >= 0x80 (UTF-8) are kept.
+ *
+ * PEQL_ESC_IDENT additionally escapes space, '[', ']' and ':' as \xNN, so
+ * that a name is a single token that cannot end a field (User@Host, Schema,
+ * Table_io) or look like "Word: value".
+ *
+ * PEQL_ESC_SPACE additionally escapes space only.  It is used for the
+ * client host, which is not user-controlled but must stay one token; it
+ * keeps "[local]" and IPv6 addresses readable.
+ *
+ * PEQL_ESC_PARAM additionally doubles single quotes and escapes a space
+ * that directly follows ':' as \x20, so that a quoted value cannot contain
+ * "Word: value".
+ *
+ * PEQL_ESC_HASH additionally escapes '#' as \x23, so that free text cannot
+ * contain "# User@Host:" or any other "# Word:" anywhere in the line.
+ *
+ * "prev" is the previous unescaped byte of the same string, or '\0'.
+ */
+static void
+peql_append_escaped_char(StringInfo buf, unsigned char c, unsigned char prev,
+						 int flags)
+{
+	switch (c)
+	{
+		case '\\':
+			appendStringInfoString(buf, "\\\\");
+			return;
+		case '\n':
+			appendStringInfoString(buf, "\\n");
+			return;
+		case '\r':
+			appendStringInfoString(buf, "\\r");
+			return;
+		case '\t':
+			appendStringInfoString(buf, "\\t");
+			return;
+		default:
+			break;
+	}
+
+	if (c < 0x20 || c == 0x7f)
+	{
+		appendStringInfo(buf, "\\x%02x", c);
+		return;
+	}
+
+	if (((flags & (PEQL_ESC_IDENT | PEQL_ESC_SPACE)) && c == ' ') ||
+		((flags & PEQL_ESC_IDENT) && (c == '[' || c == ']' || c == ':')))
+	{
+		appendStringInfo(buf, "\\x%02x", c);
+		return;
+	}
+
+	if (flags & PEQL_ESC_PARAM)
+	{
+		if (c == '\'')
+		{
+			appendStringInfoString(buf, "''");
+			return;
+		}
+		if (c == ' ' && prev == ':')
+		{
+			appendStringInfo(buf, "\\x%02x", c);
+			return;
+		}
+	}
+
+	if ((flags & PEQL_ESC_HASH) && c == '#')
+	{
+		appendStringInfo(buf, "\\x%02x", c);
+		return;
+	}
+
+	appendStringInfoChar(buf, (char) c);
+}
+
+/*
+ * Append a NUL-terminated string with peql_append_escaped_char().
+ */
+static void
+peql_append_escaped(StringInfo buf, const char *str, int flags)
+{
+	unsigned char prev = '\0';
+
+	for (const unsigned char *p = (const unsigned char *) str; *p; p++)
+	{
+		peql_append_escaped_char(buf, *p, prev, flags);
+		prev = *p;
+	}
+}
+
+/*
+ * Append statement text.  The text is kept as is, except that a line that
+ * starts with '#' gets one leading space.  That way no line of the
+ * statement can be taken for a header line, and ";\n#" never occurs
+ * inside it.  Single-line statements and statements with no line starting
+ * with '#' are written byte for byte, so their fingerprints don't change.
+ */
+static void
+peql_append_query_text(StringInfo buf, const char *text)
+{
+	const char *p = text;
+
+	for (;;)
+	{
+		const char *nl;
+
+		if (*p == '#')
+			appendStringInfoChar(buf, ' ');
+
+		nl = strchr(p, '\n');
+		if (nl == NULL)
+		{
+			appendStringInfoString(buf, p);
+			break;
+		}
+		appendBinaryStringInfo(buf, p, (int) (nl - p) + 1);
+		p = nl + 1;
+	}
+}
+
+/*
+ * Append EXPLAIN output as "# explain: <line>" header lines (the MariaDB
+ * convention: pt-query-digest ignores them because of the lowercase name,
+ * PMM skips them explicitly).  Line breaks in the plan start a new
+ * "# explain: " line; within a line, control characters, backslash and '#'
+ * are escaped (PEQL_ESC_HASH).  A ';' at the end of a line is written as
+ * \x3b so the plan cannot form ";\n#".
+ */
+static void
+peql_append_plan_lines(StringInfo buf, const char *plan)
+{
+	unsigned char prev = '\0';
+
+	appendStringInfoString(buf, "# explain: ");
+	for (const unsigned char *p = (const unsigned char *) plan; *p; p++)
+	{
+		unsigned char c = *p;
+
+		if (c == '\n')
+		{
+			appendStringInfoString(buf, "\n# explain: ");
+			prev = '\0';
+			continue;
+		}
+		if (c == ';' && (p[1] == '\n' || p[1] == '\0'))
+			appendStringInfoString(buf, "\\x3b");
+		else
+			peql_append_escaped_char(buf, c, prev, PEQL_ESC_HASH);
+		prev = c;
+	}
+	appendStringInfoChar(buf, '\n');
+}
+
+/*
+ * ──────────────────────────────────────────────────────────────────────────
  * Common header formatter
  *
  * Emits the # Time: and # User@Host: lines shared by both query and
@@ -1939,7 +2322,13 @@ peql_format_header(StringInfo buf, double duration_ms)
 	}
 
 	appendStringInfo(buf, "# Time: %s\n", timebuf);
-	appendStringInfo(buf, "# User@Host: %s[%s] @ %s []\n", user, user, host);
+	appendStringInfoString(buf, "# User@Host: ");
+	peql_append_escaped(buf, user, PEQL_ESC_IDENT);
+	appendStringInfoChar(buf, '[');
+	peql_append_escaped(buf, user, PEQL_ESC_IDENT);
+	appendStringInfoString(buf, "] @ ");
+	peql_append_escaped(buf, host, PEQL_ESC_SPACE);
+	appendStringInfoString(buf, " []\n");
 
 	return stamp_time;
 }
@@ -2028,12 +2417,14 @@ peql_format_entry(StringInfo buf, QueryDesc *queryDesc, double duration_ms)
 		}
 		PG_END_TRY();
 
+		appendStringInfo(buf, "# Thread_id: %d  Schema: ", MyProcPid);
+		peql_append_escaped(buf, db, PEQL_ESC_IDENT);
 		if (schema_name)
-			appendStringInfo(buf, "# Thread_id: %d  Schema: %s.%s  Last_errno: 0  Killed: 0\n",
-							 MyProcPid, db, schema_name);
-		else
-			appendStringInfo(buf, "# Thread_id: %d  Schema: %s  Last_errno: 0  Killed: 0\n",
-							 MyProcPid, db);
+		{
+			appendStringInfoChar(buf, '.');
+			peql_append_escaped(buf, schema_name, PEQL_ESC_IDENT);
+		}
+		appendStringInfoString(buf, "  Last_errno: 0  Killed: 0\n");
 
 		if (queryDesc->planstate && queryDesc->planstate->plan)
 		{
@@ -2251,9 +2642,12 @@ peql_format_entry(StringInfo buf, QueryDesc *queryDesc, double duration_ms)
 
 				if (relname)
 				{
-					appendStringInfo(buf, " %s.%s (hit=" INT64_FORMAT " read=" INT64_FORMAT ")",
-									 nspname ? nspname : "???",
-									 relname,
+					appendStringInfoChar(buf, ' ');
+					peql_append_escaped(buf, nspname ? nspname : "???",
+										PEQL_ESC_IDENT);
+					appendStringInfoChar(buf, '.');
+					peql_append_escaped(buf, relname, PEQL_ESC_IDENT);
+					appendStringInfo(buf, " (hit=" INT64_FORMAT " read=" INT64_FORMAT ")",
 									 plan_metrics.table_io[i].blks_hit,
 									 plan_metrics.table_io[i].blks_read);
 					if (i < n - 1 && i < 4)
@@ -2324,24 +2718,21 @@ peql_format_entry(StringInfo buf, QueryDesc *queryDesc, double duration_ms)
 						 peql_rate_limit_auto_max_bytes);
 	}
 
-	/* ---- SET timestamp line (query start time, not completion time) ---- */
-	appendStringInfo(buf, "SET timestamp=" INT64_FORMAT ";\n",
-					 (int64) stamp_time - lround(duration_ms / 1000.0));
-
-	/* ---- Query text ---- */
-	appendStringInfoString(buf, query_text);
-
-	if (buf->len > 0 && buf->data[buf->len - 1] != ';')
-		appendStringInfoChar(buf, ';');
-	appendStringInfoChar(buf, '\n');
-
-	/* ---- Bind parameter values ---- */
+	/*
+	 * ---- Bind parameter values and EXPLAIN plan ----
+	 *
+	 * These go in the header, before SET timestamp and the statement, so
+	 * that nothing user-controlled follows the statement terminator (a
+	 * parser would read it as the header of the next entry).
+	 */
 	if (peql_log_parameter_values && queryDesc->params)
 		peql_append_params(buf, queryDesc->params);
 
 	/* ---- EXPLAIN plan output (wrapped in PG_TRY for parallel safety) ---- */
 	if (peql_log_query_plan && queryDesc->planstate)
 	{
+		int			plan_start_len = buf->len;
+
 		PG_TRY();
 		{
 			ExplainState *es = NewExplainState();
@@ -2365,22 +2756,30 @@ peql_format_entry(StringInfo buf, QueryDesc *queryDesc, double duration_ms)
 			if (es->str->len > 0 && es->str->data[es->str->len - 1] == '\n')
 				es->str->data[--es->str->len] = '\0';
 
-			appendStringInfoString(buf, "# Plan:\n# ");
-			for (const char *p = es->str->data; *p; p++)
-			{
-				appendStringInfoChar(buf, *p);
-				if (*p == '\n')
-					appendStringInfoString(buf, "# ");
-			}
-			appendStringInfoChar(buf, '\n');
+			appendStringInfoString(buf, "# Plan:\n");
+			peql_append_plan_lines(buf, es->str->data);
 		}
 		PG_CATCH();
 		{
 			FlushErrorState();
-			appendStringInfoString(buf, "# Plan: <unavailable>\n");
+			/* Drop any partial plan output so the header stays well formed. */
+			buf->len = plan_start_len;
+			buf->data[buf->len] = '\0';
+			appendStringInfoString(buf, "# Plan:\n# explain: <unavailable>\n");
 		}
 		PG_END_TRY();
 	}
+
+	/* ---- SET timestamp line (query start time, not completion time) ---- */
+	appendStringInfo(buf, "SET timestamp=" INT64_FORMAT ";\n",
+					 (int64) stamp_time - lround(duration_ms / 1000.0));
+
+	/* ---- Query text ---- */
+	peql_append_query_text(buf, query_text);
+
+	if (buf->len > 0 && buf->data[buf->len - 1] != ';')
+		appendStringInfoChar(buf, ';');
+	appendStringInfoChar(buf, '\n');
 }
 
 /*
@@ -2451,8 +2850,10 @@ peql_flush_to_file(const char *data, int len)
  * ──────────────────────────────────────────────────────────────────────────
  * Parameter value formatter
  *
- * Appends a "# Parameters: $1 = '...', $2 = '...'" line to the log entry.
- * Handles NULL values and uses the datum's text output function.
+ * Appends a "# Parameters: $1 = '...', $2 = '...'" header line to the log
+ * entry.  Handles NULL values and uses the datum's text output function.
+ * Values are escaped with PEQL_ESC_PARAM | PEQL_ESC_HASH, so they stay on
+ * one line and cannot contain "# Word:" or "Word: value".
  * ──────────────────────────────────────────────────────────────────────────
  */
 static void
@@ -2500,27 +2901,7 @@ peql_append_params(StringInfo buf, ParamListInfo params)
 			getTypeOutputInfo(prm->ptype, &typoutput, &typisvarlena);
 			val = OidOutputFunctionCall(typoutput, prm->value);
 			appendStringInfoChar(buf, '\'');
-			for (const char *p = val; *p; p++)
-			{
-				switch (*p)
-				{
-					case '\'':
-						appendStringInfoString(buf, "''");
-						break;
-					case '\n':
-						appendStringInfoString(buf, "\\n");
-						break;
-					case '\r':
-						appendStringInfoString(buf, "\\r");
-						break;
-					case '\\':
-						appendStringInfoString(buf, "\\\\");
-						break;
-					default:
-						appendStringInfoChar(buf, *p);
-						break;
-				}
-			}
+			peql_append_escaped(buf, val, PEQL_ESC_PARAM | PEQL_ESC_HASH);
 			appendStringInfoChar(buf, '\'');
 			pfree(val);
 		}
@@ -2576,12 +2957,14 @@ peql_format_utility_entry(StringInfo buf, const char *queryString,
 		}
 		PG_END_TRY();
 
+		appendStringInfo(buf, "# Thread_id: %d  Schema: ", MyProcPid);
+		peql_append_escaped(buf, db, PEQL_ESC_IDENT);
 		if (schema_name)
-			appendStringInfo(buf, "# Thread_id: %d  Schema: %s.%s  Last_errno: 0  Killed: 0\n",
-							 MyProcPid, db, schema_name);
-		else
-			appendStringInfo(buf, "# Thread_id: %d  Schema: %s  Last_errno: 0  Killed: 0\n",
-							 MyProcPid, db);
+		{
+			appendStringInfoChar(buf, '.');
+			peql_append_escaped(buf, schema_name, PEQL_ESC_IDENT);
+		}
+		appendStringInfoString(buf, "  Last_errno: 0  Killed: 0\n");
 
 		appendStringInfoString(buf, "# Bytes_sent: 0\n");
 
@@ -2615,17 +2998,18 @@ peql_format_utility_entry(StringInfo buf, const char *queryString,
 						 peql_rate_limit_auto_max_bytes);
 	}
 
+	/* Parameters go in the header, before the statement (see above). */
+	if (peql_log_parameter_values && params)
+		peql_append_params(buf, params);
+
 	/* SET timestamp reflects query start time, not completion time. */
 	appendStringInfo(buf, "SET timestamp=" INT64_FORMAT ";\n",
 					 (int64) stamp_time - lround(duration_ms / 1000.0));
-	appendStringInfoString(buf, queryString ? queryString : "");
+	peql_append_query_text(buf, queryString ? queryString : "");
 
 	if (buf->len > 0 && buf->data[buf->len - 1] != ';')
 		appendStringInfoChar(buf, ';');
 	appendStringInfoChar(buf, '\n');
-
-	if (peql_log_parameter_values && params)
-		peql_append_params(buf, params);
 }
 
 /*

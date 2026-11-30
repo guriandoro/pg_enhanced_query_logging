@@ -18,6 +18,9 @@ DATA = pg_enhanced_query_logging--1.0.sql \
 	pg_enhanced_query_logging--1.2--1.3.sql
 
 REGRESS = 01_basic 02_guc 03_filtering
+# Applies only when pg_regress starts a temporary instance ("make check" in a
+# source tree). For installcheck, the server must preload the library itself.
+REGRESS_OPTS = --temp-config $(srcdir)/regress.conf
 
 TAP_TESTS = 1
 
