@@ -150,7 +150,7 @@ Three tests in `sql/` validate core SQL behavior:
 
 Expected output files live in `expected/`. A failing test produces `regression.diffs` with the mismatch.
 
-**Note:** The `02_guc` test checks GUC default values via `SHOW`. It expects the server to be running with default `peql.*` settings. If you have customized `peql.*` values in `postgresql.conf` (e.g., `peql.log_min_duration = 0`), the test will fail because the `SHOW` output won't match the expected defaults. Run `installcheck` against a server with no custom `peql.*` configuration, or use the TAP tests which spin up their own isolated instances.
+**Note:** `installcheck` runs the SQL tests against your existing server, so that server must have the same settings as `regress.conf`: `shared_preload_libraries = 'pg_enhanced_query_logging'` and no `peql.*` settings. The `02_guc` test checks GUC default values via `SHOW`; if you have customized `peql.*` values in `postgresql.conf` (e.g., `peql.log_min_duration = 0`), the `SHOW` output won't match the expected defaults. Without the preload, `01_basic` and `02_guc` fail. When pg_regress starts its own temporary instance (Meson, or `make check` in a PostgreSQL source tree), it uses `regress.conf` as `--temp-config`. The TAP tests spin up their own isolated instances.
 
 ## TAP Tests
 
@@ -181,13 +181,28 @@ Tests marked "known bugs, TODO" wrap the failing assertions in Test::More `TODO`
 
 ## Meson Build
 
-The extension includes a `meson.build` for compatibility with PostgreSQL's Meson build system (PG 16+). When building as part of the PostgreSQL source tree:
+The extension includes a `meson.build` for PostgreSQL's Meson build system
+(PG 16+). It uses variables defined by the core build (`contrib_mod_args`,
+`tests`), so it only works inside a PostgreSQL source tree, not standalone:
 
 ```bash
-meson setup build
+# In a PostgreSQL source tree, matching your target version
+cp -R /path/to/pg_enhanced_query_logging contrib/
+echo "subdir('pg_enhanced_query_logging')" >> contrib/meson.build
+meson setup build --prefix=/path/to/pg-install
 cd build
-meson test --suite pg_enhanced_query_logging
+ninja && ninja install
+meson test --suite setup --suite pg_enhanced_query_logging
 ```
+
+`meson test` runs the SQL regression tests in a temporary instance configured
+with `regress.conf` (preloads the library, default `peql.*` settings), plus the
+TAP tests listed in `meson.build`. On macOS, run `ninja install` before
+`meson test`: System Integrity Protection strips `DYLD_LIBRARY_PATH` when
+pg_regress starts `psql` through `/bin/sh`, so the binaries need `libpq` at the
+install prefix.
+
+CI does not build with Meson; the PGXS build is the primary path.
 
 ## CI/CD (Continuous Integration / Continuous Delivery)
 
