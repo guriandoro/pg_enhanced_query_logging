@@ -101,3 +101,10 @@ Both report one event per entry, with the right user, query and
 at every `peql.log_verbosity`, with and without parameters and plans. A
 client host name from reverse DNS (`log_hostname = on`) that contains `[`,
 `]` or `#` is reported as is and doesn't change the parsed user or host.
+
+At `full` verbosity, both also read the plan flags `Full_scan`, `Tmp_table`,
+`Tmp_table_on_disk`, `Filesort` and `Filesort_on_disk` as boolean (`Yes`/`No`)
+attributes. They have the names Percona Server uses, so PMM's slow-log agent
+maps them to the QAN metrics "Full Scan", "Tmp Table", "Tmp Table on Disk",
+"Filesort" and "Filesort on Disk", and pt-query-digest reports each as a
+percentage of queries.

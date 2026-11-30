@@ -21,7 +21,7 @@ The extension hooks into the executor pipeline to capture timing, buffer I/O, WA
 
 - **[pt-query-digest compatibility](doc/pt-query-digest.md)** -- output format matches the MySQL slow query log so `pt-query-digest --type slowlog` works out of the box
 - **[Three verbosity levels](doc/output-format.md)** -- from lightweight timing-only (`minimal`) to full buffer/WAL/JIT instrumentation (`full`)
-- **[Plan quality indicators](doc/architecture.md#plan-tree-analysis)** -- `Full_scan`, `Filesort`, `Filesort_on_disk`, `Temp_table`, `Temp_table_on_disk` derived from the actual plan tree
+- **[Plan quality indicators](doc/architecture.md#plan-tree-analysis)** -- `Full_scan`, `Filesort`, `Filesort_on_disk`, `Tmp_table`, `Tmp_table_on_disk` derived from the actual plan tree
 - **[Rate limiting](doc/configuration.md#rate-limiting)** -- per-session or per-query sampling with an always-log override for very slow queries
 - **[Buffer, WAL, and I/O timing metrics](doc/output-format.md#field-reference)** -- shared/local/temp block counts, read/write times, WAL records and bytes
 - **[JIT metrics](doc/output-format.md#field-reference)** -- function count, generation/optimization/inlining/emission times
