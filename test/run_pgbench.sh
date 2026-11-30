@@ -57,6 +57,8 @@
 #   PEQL_PG_PASSWORD        Password            (default: peqltest)
 #   PEQL_PG_USER            User                (default: postgres)
 #   PEQL_PG_DATABASE        Database            (default: postgres)
+#   PEQL_NAME_PREFIX        Container name prefix used by the deploy
+#                           scripts (default: peql)
 #
 set -euo pipefail
 
@@ -77,7 +79,7 @@ fail()  { printf '\033[1;31m  x %s\033[0m\n' "$*"; exit 1; }
 # -- PMM annotation helper ------------------------------------------------
 
 detect_pmm_client() {
-    for name in peql-pmm-client peql-pmm-client-rhel; do
+    for name in "${NAME_PREFIX}-pmm-client" "${NAME_PREFIX}-pmm-client-rhel"; do
         if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$name"; then
             echo "$name"
             return
@@ -85,6 +87,8 @@ detect_pmm_client() {
     done
     echo ""
 }
+
+NAME_PREFIX="${PEQL_NAME_PREFIX:-peql}"
 
 PMM_CLIENT_CONTAINER=$(detect_pmm_client)
 
@@ -103,7 +107,7 @@ pmm_annotate() {
 # -- detect container and auto-resolve port ------------------------------
 
 detect_container() {
-    for name in peql-pg18-test peql-pg18-rhel-test; do
+    for name in "${NAME_PREFIX}-pg18-test" "${NAME_PREFIX}-pg18-rhel-test"; do
         if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$name"; then
             echo "$name"
             return
@@ -195,6 +199,10 @@ restart_pg() {
 }
 
 # -- validate ------------------------------------------------------------
+
+for cmd in psql pgbench bc; do
+    command -v "$cmd" >/dev/null 2>&1 || fail "$cmd is required but not found in PATH"
+done
 
 info "Validating connection to PostgreSQL at $PG_HOST:$PG_PORT"
 if ! psql_cmd -c "SELECT 1;" >/dev/null 2>&1; then
