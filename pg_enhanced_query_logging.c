@@ -23,6 +23,7 @@
  */
 #include "postgres.h"
 
+#include "access/parallel.h"
 #include "access/xact.h"
 #include <dirent.h>
 #include <fcntl.h>
@@ -315,10 +316,15 @@ static int planner_nesting_level = 0;
  * Convenience macro: the extension is "active" when it is enabled, the
  * duration threshold is set (>= 0), and we are either at the top-level
  * statement or nested-statement logging is on.
+ *
+ * Parallel workers run the executor hooks too, with the leader's GUCs and
+ * nesting_level 0.  They must stay inactive: the leader logs the query
+ * once, and core already folds the workers' node instrumentation and
+ * buffer usage into the leader's counters.
  */
 #define peql_active() \
 	(peql_enabled && peql_log_min_duration >= 0 && \
-	 (nesting_level == 0 || peql_log_nested))
+	 (nesting_level == 0 || peql_log_nested) && !IsParallelWorker())
 
 /* Saved previous hook values so we can chain properly. */
 static post_parse_analyze_hook_type prev_post_parse_analyze = NULL;
@@ -455,8 +461,8 @@ peql_rate_limit_type_assign(int newval, void *extra)
  * ──────────────────────────────────────────────────────────────────────────
  * Module load callback
  *
- * Registers all GUC variables and installs executor hooks.  Called once
- * when the module is loaded via shared_preload_libraries (or LOAD).
+ * Registers all GUC variables and installs executor hooks.  The hooks are
+ * only installed when the module is loaded via shared_preload_libraries.
  * ──────────────────────────────────────────────────────────────────────────
  */
 void
@@ -740,6 +746,15 @@ _PG_init(void)
 
 	/* Reserve the "peql" GUC prefix so no other extension can claim it. */
 	MarkGUCPrefixReserved("peql");
+
+	/*
+	 * Without shared_preload_libraries (CREATE EXTENSION, LOAD,
+	 * session_preload_libraries) the shared memory hooks never run, so
+	 * peql_shared stays NULL.  Define the GUCs so their settings are
+	 * accepted, but install no hooks; the SQL functions report an error.
+	 */
+	if (!process_shared_preload_libraries_in_progress)
+		return;
 
 	/* ---- Install shared memory hooks (for adaptive rate limiting) ---- */
 	prev_shmem_request_hook = shmem_request_hook;
@@ -1180,10 +1195,16 @@ peql_txn_accum_reset(void)
 	peql_txn_accum.statement_count = 0;
 	peql_txn_accum.active = false;
 
+	/*
+	 * Free the text buffer rather than just resetting it, so a large
+	 * transaction does not pin its buffer for the rest of the session.  It
+	 * is allocated again in TopMemoryContext on the next append.
+	 */
 	if (peql_txn_accum.query_texts.data)
-		resetStringInfo(&peql_txn_accum.query_texts);
-	else
-		initStringInfo(&peql_txn_accum.query_texts);
+		pfree(peql_txn_accum.query_texts.data);
+	peql_txn_accum.query_texts.data = NULL;
+	peql_txn_accum.query_texts.len = 0;
+	peql_txn_accum.query_texts.maxlen = 0;
 }
 
 static void
@@ -1234,7 +1255,8 @@ peql_write_txn_log_entry(void)
 						 (int64) stamp_time -
 						 lround(peql_txn_accum.total_duration_ms / 1000.0));
 
-		appendStringInfoString(&buf, peql_txn_accum.query_texts.data);
+		if (peql_txn_accum.query_texts.data)
+			appendStringInfoString(&buf, peql_txn_accum.query_texts.data);
 		if (buf.len > 0 && buf.data[buf.len - 1] != '\n')
 			appendStringInfoChar(&buf, '\n');
 
@@ -1258,7 +1280,7 @@ peql_write_txn_log_entry(void)
 static void
 peql_xact_callback(XactEvent event, void *arg)
 {
-	if (!peql_txn_accum.active)
+	if (!peql_txn_accum.active || IsParallelWorker())
 		return;
 
 	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT)
@@ -1352,7 +1374,7 @@ peql_planner(Query *parse, const char *query_string,
  * ──────────────────────────────────────────────────────────────────────────
  * ExecutorStart hook
  *
- * If the extension is active, enable full instrumentation on this query
+ * If the extension is active, enable the instrumentation this query needs
  * so we can collect timing, buffer, and WAL metrics when it finishes.
  * ──────────────────────────────────────────────────────────────────────────
  */
@@ -1362,18 +1384,27 @@ peql_ExecutorStart(QueryDesc *queryDesc, int eflags)
 	/*
 	 * Enable per-node instrumentation before the executor builds the plan
 	 * state tree.  ExecInitNode reads instrument_options to decide whether
-	 * to attach Instrumentation structs to each node; we need those for
-	 * Rows_examined, sort-spill detection, and other plan-tree metrics.
+	 * to attach Instrumentation structs to each node.  This applies to
+	 * every query, logged or not, so request only what the log entry
+	 * reads: per-node timing costs two clock reads per tuple per node.
 	 *
-	 * At full verbosity we request INSTRUMENT_ALL (timing + buffers); at
-	 * lower levels INSTRUMENT_TIMER suffices for the top-level totaltime.
+	 * The overall duration comes from queryDesc->totaltime, allocated
+	 * below, not from per-node instrumentation.  The plan walker (full
+	 * verbosity only) needs per-node row counts for Rows_examined and
+	 * buffer counts for Table_io.  Per-node timing and WAL counters are
+	 * only shown by the EXPLAIN ANALYZE output of peql.log_query_plan.
 	 */
 	if (peql_active())
 	{
-		if (peql_log_verbosity >= PEQL_LOG_VERBOSITY_FULL)
-			queryDesc->instrument_options |= INSTRUMENT_ALL;
-		else
-			queryDesc->instrument_options |= INSTRUMENT_TIMER;
+		if (peql_log_query_plan)
+		{
+			if (peql_log_verbosity >= PEQL_LOG_VERBOSITY_FULL)
+				queryDesc->instrument_options |= INSTRUMENT_ALL;
+			else
+				queryDesc->instrument_options |= INSTRUMENT_TIMER;
+		}
+		else if (peql_log_verbosity >= PEQL_LOG_VERBOSITY_FULL)
+			queryDesc->instrument_options |= INSTRUMENT_ROWS | INSTRUMENT_BUFFERS;
 	}
 
 	/* Chain to any previously-installed hook, or the standard function. */
@@ -1565,6 +1596,16 @@ peql_ExecutorEnd(QueryDesc *queryDesc)
 
 			if (queryDesc->sourceText)
 			{
+				/*
+				 * The accumulator lives across statements until COMMIT or
+				 * ABORT, so it must not be allocated in the per-statement
+				 * context that is current here (PortalContext or
+				 * MessageContext), which is freed before the next one.
+				 */
+				MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+
+				if (peql_txn_accum.query_texts.data == NULL)
+					initStringInfo(&peql_txn_accum.query_texts);
 				if (peql_txn_accum.query_texts.len > 0)
 					appendStringInfoString(&peql_txn_accum.query_texts, "\n");
 				appendStringInfoString(&peql_txn_accum.query_texts,
@@ -1572,6 +1613,7 @@ peql_ExecutorEnd(QueryDesc *queryDesc)
 				if (peql_txn_accum.query_texts.len > 0 &&
 					peql_txn_accum.query_texts.data[peql_txn_accum.query_texts.len - 1] != ';')
 					appendStringInfoChar(&peql_txn_accum.query_texts, ';');
+				MemoryContextSwitchTo(oldcxt);
 			}
 		}
 		else if (msec >= peql_log_min_duration)
@@ -1626,7 +1668,7 @@ peql_ProcessUtility(PlannedStmt *pstmt,
 	is_execute = IsA(pstmt->utilityStmt, ExecuteStmt);
 
 	do_log = peql_log_utility && peql_enabled && peql_log_min_duration >= 0 &&
-		(nesting_level == 0 || peql_log_nested);
+		(nesting_level == 0 || peql_log_nested) && !IsParallelWorker();
 
 	if (do_log)
 		INSTR_TIME_SET_CURRENT(start);
@@ -2673,6 +2715,19 @@ peql_write_utility_log_entry(const char *queryString, double duration_ms,
  */
 
 /*
+ * Error out if the module was not loaded via shared_preload_libraries, in
+ * which case the shared memory counters do not exist.
+ */
+static void
+peql_check_loaded(void)
+{
+	if (peql_shared == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("pg_enhanced_query_logging must be loaded via \"shared_preload_libraries\"")));
+}
+
+/*
  * pg_enhanced_query_logging_reset()
  *
  * Rotates the slow query log file by renaming it to .old, so concurrent
@@ -2684,6 +2739,8 @@ pg_enhanced_query_logging_reset(PG_FUNCTION_ARGS)
 {
 	char	logpath[MAXPGPATH];
 	char	oldpath[MAXPGPATH];
+
+	peql_check_loaded();
 
 	if (!superuser())
 		ereport(ERROR,
@@ -2737,6 +2794,8 @@ pg_enhanced_query_logging_stats(PG_FUNCTION_ARGS)
 	TupleDesc	tupdesc;
 	Datum		values[5];
 	bool		nulls[5] = {false, false, false, false, false};
+
+	peql_check_loaded();
 
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		ereport(ERROR,

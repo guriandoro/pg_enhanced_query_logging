@@ -37,18 +37,23 @@ jobs:
             libkrb5-dev \
             libipc-run-perl
           echo "/usr/lib/postgresql/${{ matrix.pg_version }}/bin" >> $GITHUB_PATH
+          echo "PG_CONFIG=/usr/lib/postgresql/${{ matrix.pg_version }}/bin/pg_config" >> $GITHUB_ENV
 
       - name: Install PostgreSQL (macOS)
         if: runner.os == 'macOS'
         run: |
           brew install postgresql@${{ matrix.pg_version }}
           echo "$(brew --prefix postgresql@${{ matrix.pg_version }})/bin" >> $GITHUB_PATH
+          echo "PG_CONFIG=$(brew --prefix postgresql@${{ matrix.pg_version }})/bin/pg_config" >> $GITHUB_ENV
           cpan -T IPC::Run
 
+      # Pass PG_CONFIG explicitly: the runner image may ship another
+      # PostgreSQL version, and sudo resets PATH, so a bare "sudo make
+      # install" can pick up the wrong pg_config.
       - name: Build and install extension
         run: |
-          make USE_PGXS=1
-          sudo make install USE_PGXS=1
+          make USE_PGXS=1 PG_CONFIG="$PG_CONFIG"
+          sudo make install USE_PGXS=1 PG_CONFIG="$PG_CONFIG"
 
       - name: Start PostgreSQL for installcheck
         run: |
@@ -70,7 +75,7 @@ jobs:
           fi
 
       - name: Run tests (pg_regress + TAP)
-        run: make installcheck USE_PGXS=1
+        run: make installcheck USE_PGXS=1 PG_CONFIG="$PG_CONFIG"
 
       - name: Upload test results on failure
         if: failure()

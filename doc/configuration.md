@@ -57,7 +57,7 @@ See [Disk Space Protection](disk-space-protection.md) for full details on behavi
 | GUC | Type | Default | Context | Description |
 |-----|------|---------|---------|-------------|
 | `peql.log_parameter_values` | bool | `off` | SUSET | Append bind parameter values to the log entry |
-| `peql.log_query_plan` | bool | `off` | SUSET | Include EXPLAIN ANALYZE output in the log entry |
+| `peql.log_query_plan` | bool | `off` | SUSET | Include EXPLAIN ANALYZE output in the log entry. Turns on per-node timing for every query, logged or not, which can slow queries that process many rows |
 | `peql.log_query_plan_format` | enum | `text` | SUSET | EXPLAIN output format: `text` or `json` |
 
 ## Context Values

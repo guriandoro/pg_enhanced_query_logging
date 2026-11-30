@@ -2,6 +2,8 @@
 
 [Back to README](../README.md)
 
+Both functions need the module in `shared_preload_libraries`, because their counters live in shared memory. If the library is only loaded by `CREATE EXTENSION`, `LOAD` or `session_preload_libraries`, nothing is logged and both functions fail with `ERROR: pg_enhanced_query_logging must be loaded via "shared_preload_libraries"`.
+
 ## `pg_enhanced_query_logging_reset()`
 
 Rotates the slow query log file (renames to `.old`) and resets the global statistics counters. Requires superuser privileges.
