@@ -69,14 +69,10 @@ SELECT /* qid_ext_marker */ count(*) FROM qid_t \parse qid_ext
 		or diag("psql stderr: $err");
 
 	@ids = map { query_id_of($_) } @entries;
-	{
-		local $TODO = 'executions on a cached plan skip parse analysis and are '
-			. 'logged without Query_id';
-		is(scalar(grep { defined } @ids), 3,
-			"extended protocol: every execution has a Query_id");
-		is(scalar(keys %{{ map { ($_ // 'undef') => 1 } @ids }}), 1,
-			"extended protocol: all executions carry the same Query_id");
-	}
+	is(scalar(grep { defined } @ids), 3,
+		"extended protocol: every execution has a Query_id");
+	is(scalar(keys %{{ map { ($_ // 'undef') => 1 } @ids }}), 1,
+		"extended protocol: all executions carry the same Query_id");
 }
 
 # ── Test 2: SQL-level PREPARE / EXECUTE ──
@@ -100,12 +96,8 @@ is(scalar(grep { defined } @ids), 3,
 	"SQL PREPARE/EXECUTE: every execution has a Query_id");
 is(scalar(keys %{{ map { ($_ // 'undef') => 1 } @ids }}), 1,
 	"SQL PREPARE/EXECUTE: all executions carry the same Query_id");
-{
-	local $TODO = 'EXECUTE of a prepared statement is logged with the id of '
-		. 'the EXECUTE statement, not the id of the prepared query';
-	is($ids[0] // 'none', $plain_id // 'x',
-		"SQL PREPARE/EXECUTE: Query_id matches the id of the same query run directly");
-}
+is($ids[0] // 'none', $plain_id // 'x',
+	"SQL PREPARE/EXECUTE: Query_id matches the id of the same query run directly");
 
 # ── Test 3: stale values after a failed statement ──
 # First run the failing statement while it succeeds (empty table) to learn
@@ -121,7 +113,7 @@ ok(defined $err_id, "failing statement: Query_id learned from a successful run")
 
 SKIP:
 {
-	skip $no_bind_named, 4 unless $has_bind_named;
+	skip $no_bind_named, 5 unless $has_bind_named;
 
 	$node->safe_psql('postgres', "INSERT INTO qid_t VALUES (1)");
 	$node->safe_psql('postgres', "SELECT pg_enhanced_query_logging_reset()");
@@ -139,14 +131,12 @@ SELECT /* qid_err_marker */ 1 / (id - id) FROM qid_t;
 
 	my $after = $entries[1] // '';
 	my $after_id = query_id_of($after);
-	{
-		local $TODO = 'values left by a failed statement leak into the next '
-			. 'cached-plan execution';
-		isnt($after_id // 'none', $err_id // 'x',
-			"after an error: cached-plan execution does not report the failed statement's Query_id");
-		unlike($after, qr/^# Plan_time: /m,
-			"after an error: cached-plan execution does not report a Plan_time");
-	}
+	isnt($after_id // 'none', $err_id // 'x',
+		"after an error: cached-plan execution does not report the failed statement's Query_id");
+	is($after_id // 'none', query_id_of($entries[0]) // 'x',
+		"after an error: cached-plan execution reports its own Query_id");
+	unlike($after, qr/^# Plan_time: /m,
+		"after an error: cached-plan execution does not report a Plan_time");
 }
 
 is($node->safe_psql('postgres', 'SELECT 1'), '1', "server still up");

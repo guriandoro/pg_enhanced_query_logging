@@ -177,7 +177,7 @@ Requires: **`peql.log_verbosity = 'full'`** and **`peql.track_wal = on`** (defau
 # Plan_time: 0.003210
 ```
 
-Wall-clock time spent in the planner, measured separately from execution via a planner hook. Useful for identifying queries where planning dominates total latency (e.g., complex joins, many partitions).
+Wall-clock time spent in the planner, measured separately from execution via a planner hook. Useful for identifying queries where planning dominates total latency (e.g., complex joins, many partitions). An execution that reuses a cached plan (for example a prepared statement with a generic plan) did no planning, so it has no `Plan_time` line.
 
 Requires: **`peql.log_verbosity = 'full'`** and **`peql.track_planning = on`**.
 
