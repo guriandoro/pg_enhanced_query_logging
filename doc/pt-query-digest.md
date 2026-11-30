@@ -96,7 +96,8 @@ The log format, including the escaping and the header position of
   (`github.com/percona/go-mysql/log/slow`, version
   `v0.0.0-20260721111653-2a02c0e64767`). It skips `# explain: ` lines.
 
-Both report one event per entry, with the right user, query and
+Both report one event per entry, with the right time (see
+[The Time Line](output-format.md#the-time-line)), user, query and
 `Query_time`, `Lock_time`, `Rows_sent`, `Rows_examined` and `Rows_affected`,
 at every `peql.log_verbosity`, with and without parameters and plans. A
 client host name from reverse DNS (`log_hostname = on`) that contains `[`,

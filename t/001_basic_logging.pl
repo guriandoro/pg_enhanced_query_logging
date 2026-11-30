@@ -30,8 +30,8 @@ ok(-f $log_file, "log file exists after running a query");
 # ── Test 2: log entry contains required pt-query-digest fields ──
 my $content = slurp_file($log_file);
 
-like($content, qr/^# Time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+$/m,
-	"log entry contains # Time: line in ISO-8601 format");
+like($content, qr/^# Time: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}[+-]\d{2}:\d{2}$/m,
+	"log entry contains # Time: line in ISO-8601 format with a UTC offset");
 
 like($content, qr/^# User\@Host: \S+\[\S+\] @ \S* \[\]$/m,
 	"log entry contains # User\@Host: line");

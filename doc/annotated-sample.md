@@ -45,7 +45,7 @@ peql.rate_limit_auto_max_bytes       = 10485760
 ## The Log Entry
 
 ```
-# Time: 2026-03-11T09:15:32.847291
+# Time: 2026-03-11T09:15:32.847291+01:00
 # User@Host: app_user[app_user] @ 10.0.1.42 []
 # Thread_id: 48712  Schema: mydb.public
 # Bytes_sent: 16384
@@ -98,11 +98,11 @@ SELECT o.id, o.total, c.name
 ### Timestamp and Connection Identity
 
 ```
-# Time: 2026-03-11T09:15:32.847291
+# Time: 2026-03-11T09:15:32.847291+01:00
 # User@Host: app_user[app_user] @ 10.0.1.42 []
 ```
 
-- **Time** -- ISO-8601 timestamp (microsecond precision) of when the log entry was written.
+- **Time** -- ISO-8601 timestamp (microsecond precision) of when the log entry was written, with its offset from UTC. It is in the server's `log_timezone` (here `+01:00`), whatever the session's `TimeZone`. See [The Time Line](output-format.md#the-time-line).
 - **User@Host** -- The PostgreSQL role and the client's IP address, matching the MySQL slow log `User@Host` format so pt-query-digest can parse it.
 
 These lines appear at **all** verbosity levels. No special GUCs beyond `peql.enabled` and `peql.log_min_duration` are needed.
