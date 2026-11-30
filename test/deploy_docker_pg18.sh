@@ -69,6 +69,40 @@ wait_for_pg() {
     done
 }
 
+# Fail unless pg_enhanced_query_logging is in shared_preload_libraries.
+check_preload() {
+    local libs
+    libs=$(docker exec "$CONTAINER_NAME" psql -U postgres -tAc "SHOW shared_preload_libraries;")
+    case ",${libs// /}," in
+        *,pg_enhanced_query_logging,*)
+            ok "shared_preload_libraries = '$libs'" ;;
+        *)
+            fail "pg_enhanced_query_logging is not preloaded (shared_preload_libraries = '$libs')" ;;
+    esac
+}
+
+# Run a marked query and fail unless it shows up in peql-slow.log.
+check_log_entry() {
+    local marker="peql_deploy_check_$$"
+    docker exec "$CONTAINER_NAME" psql -U postgres -c \
+        "SELECT '$marker' AS marker, generate_series(1, 100);" >/dev/null
+    sleep 1
+    docker exec "$CONTAINER_NAME" bash -c '
+        DATA_DIR=$(psql -U postgres -tAc "SHOW data_directory;")
+        LOG_DIR=$(psql -U postgres -tAc "SHOW log_directory;")
+        head -20 "${DATA_DIR}/${LOG_DIR}/peql-slow.log" 2>/dev/null
+    ' || true
+    if docker exec "$CONTAINER_NAME" bash -c '
+        DATA_DIR=$(psql -U postgres -tAc "SHOW data_directory;")
+        LOG_DIR=$(psql -U postgres -tAc "SHOW log_directory;")
+        grep -q "$1" "${DATA_DIR}/${LOG_DIR}/peql-slow.log" 2>/dev/null
+    ' _ "$marker"; then
+        ok "Test query was logged to peql-slow.log"
+    else
+        fail "Test query was not logged to peql-slow.log"
+    fi
+}
+
 wait_for_pmm() {
     local retries=60
     info "Waiting for PMM server to become healthy"
@@ -176,7 +210,6 @@ docker run -d \
     -e POSTGRES_PASSWORD="$PG_PASSWORD" \
     -p "${PG_PORT}:5432" \
     "$PG_IMAGE" \
-    -c shared_preload_libraries="" \
     >/dev/null
 
 wait_for_pg
@@ -267,7 +300,8 @@ docker exec "$CONTAINER_NAME" bash -c '
 
 docker restart "$CONTAINER_NAME"
 wait_for_pg
-ok "PostgreSQL restarted with pg_enhanced_query_logging preloaded"
+ok "PostgreSQL restarted"
+check_preload
 
 # --- create the extension and verify ----------------------------------------
 
@@ -276,20 +310,8 @@ docker exec "$CONTAINER_NAME" psql -U postgres -c \
     "CREATE EXTENSION pg_enhanced_query_logging;"
 ok "Extension created"
 
-docker exec "$CONTAINER_NAME" psql -U postgres -c \
-    "SHOW shared_preload_libraries;"
-
 info "Running a test query to verify logging"
-docker exec "$CONTAINER_NAME" psql -U postgres -c \
-    "SELECT generate_series(1, 100);" >/dev/null
-
-sleep 1
-
-docker exec "$CONTAINER_NAME" bash -c '
-    DATA_DIR=$(psql -U postgres -tAc "SHOW data_directory;")
-    LOG_DIR=$(psql -U postgres -tAc "SHOW log_directory;")
-    cat "${DATA_DIR}/${LOG_DIR}/peql-slow.log" 2>/dev/null | head -20
-' || true
+check_log_entry
 
 # --- PMM client setup -------------------------------------------------------
 
