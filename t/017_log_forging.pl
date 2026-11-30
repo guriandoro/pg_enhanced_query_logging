@@ -22,11 +22,10 @@ use Test::More;
 #       users it reports, using `--type slowlog` for both a report and
 #       `--output slowlog`.
 #
-# The assertions that demonstrate a known bug are wrapped in TODO blocks
-# so that the suite stays green while the bug exists and reports
-# "unexpectedly succeeded" once it is fixed.  Checks that must hold in any
-# case (the server survives, the legitimate statements were logged, and
-# pt-query-digest runs successfully on the log) are outside TODO.
+# PEQL defends against this by escaping identifiers and parameter values,
+# prefixing a space to statement lines that start with "#", and writing
+# Parameters and the plan ("# explain: " lines) in the entry's header, before
+# the statement.  See doc/output-format.md.
 
 my $node = setup_peql_node();
 
@@ -138,14 +137,7 @@ sub digest
 # up in the digest.
 sub check_log
 {
-	my ($log, $tag, $expected, $allowed, %opts) = @_;
-	# strict: these generic checks are expected to hold (no known bug)
-	my $todo = $opts{strict} ? undef : 'log entries can be forged through user-controlled text';
-	# Some vectors corrupt the entries without changing the event count, or
-	# without introducing a foreign user; keep those checks as plain
-	# regression guards.
-	my $todo_events = $opts{strict_events} ? undef : $todo;
-	my $todo_users = $opts{strict_users} ? undef : $todo;
+	my ($log, $tag, $expected, $allowed) = @_;
 
 	my $n = count_entries($log);
 	my $nuh = count_userhost($log);
@@ -153,16 +145,18 @@ sub check_log
 
 	cmp_ok($n, '>=', 1, "$tag: at least one entry was logged");
 
-	TODO:
-	{
-		local $TODO = $todo;
-		is("$n/$nuh", "$expected/$expected",
-			"$tag: Perl count of '# Time:' / '# User\@Host:' lines equals statements run");
-	}
+	is("$n/$nuh", "$expected/$expected",
+		"$tag: Perl count of '# Time:' / '# User\@Host:' lines equals statements run");
+
+	# Nothing may follow a statement terminator except the next entry.
+	my @after = $log =~ /;\n(?!# Time: )(#.*)$/mg;
+	is(scalar(@after), 0,
+		"$tag: no '#' line directly after a statement terminator")
+	  or diag("lines after a terminator: " . join(' | ', @after));
 
 	SKIP:
 	{
-		skip 'pt-query-digest not available', 3 unless defined $ptqd;
+		skip 'pt-query-digest not available', 4 unless defined $ptqd;
 
 		my $d = digest($log, $tag);
 		ok($d->{ok}, "$tag: pt-query-digest parses the log without error")
@@ -171,25 +165,20 @@ sub check_log
 		diag("$tag: pt-query-digest events=$d->{events} users="
 			  . join(' | ', @{ $d->{userhost} }));
 
-		TODO:
-		{
-			local $TODO = $todo_events;
-			is($d->{events}, $expected,
-				"$tag: pt-query-digest event count equals statements run");
-		}
+		is($d->{events}, $expected,
+			"$tag: pt-query-digest event count equals statements run");
 
-		TODO:
-		{
-			local $TODO = $todo_users;
-			my %allowed = map { $_ => 1 } @$allowed;
-			my @bad = grep {
-				my ($u) = /^([^\[]*)\[/;
-				!defined $u || !$allowed{$u}
-			} @{ $d->{userhost} };
-			is(scalar(@bad), 0,
-				"$tag: pt-query-digest reports no user other than the real ones")
-			  or diag("unexpected User\@Host lines: " . join(' | ', @bad));
-		}
+		my %allowed = map { $_ => 1 } @$allowed;
+		my @bad = grep {
+			my ($u) = /^([^\[]*)\[/;
+			!defined $u || !$allowed{$u}
+		} @{ $d->{userhost} };
+		is(scalar(@bad), 0,
+			"$tag: pt-query-digest reports no user other than the real ones")
+		  or diag("unexpected User\@Host lines: " . join(' | ', @bad));
+
+		unlike($d->{slow}, qr/^# Query_time: 999/m,
+			"$tag: no forged Query_time in pt-query-digest output");
 		return $d;
 	}
 	return;
@@ -216,6 +205,10 @@ subtest 'query text: forged entry hidden in a comment' => sub {
 	my $log = $get->();
 
 	check_log($log, 'comment', 1, ['mallory']);
+	like($log, qr/^ # Time: 2026-01-01T00:00:00\.000000$/m,
+		'comment: statement line starting with "#" gets a leading space');
+	like($log, qr/^SET timestamp=1767225600;\nDROP TABLE payroll;\*\/;$/m,
+		'comment: other statement lines are written unchanged');
 	ok($node->safe_psql('postgres', 'SELECT 1') eq '1', 'server still up');
 };
 
@@ -240,9 +233,38 @@ subtest 'utility statement text: forged entry hidden in a comment' => sub {
 	my $log = $get->();
 
 	check_log($log, 'utility', 1, ['mallory']);
+	like($log, qr/^ # User\@Host: postgres\[postgres\] \@ evil \[\]$/m,
+		'utility: statement line starting with "#" gets a leading space');
 	$node->safe_psql('postgres',
 		"ALTER ROLE mallory RESET peql.log_utility");
 	ok($node->safe_psql('postgres', 'SELECT 1') eq '1', 'server still up');
+};
+
+# ── Vector 3b: same, through a transaction entry ──
+subtest 'transaction entry text: forged entry hidden in a comment' => sub {
+	$node->safe_psql('postgres',
+		"ALTER ROLE mallory SET peql.log_transaction = on");
+	my $get = fresh_log();
+	run_as('mallory',
+		"BEGIN;\nSELECT 1 /*\n" . forged_entry('postgres') . "*/;\nCOMMIT;");
+	my $log = $get->();
+
+	like($log, qr/Statements: /, 'transaction: a transaction entry was logged');
+	check_log($log, 'txn', 1, ['mallory']);
+	$node->safe_psql('postgres',
+		"ALTER ROLE mallory RESET peql.log_transaction");
+	ok($node->safe_psql('postgres', 'SELECT 1') eq '1', 'server still up');
+};
+
+# ── Vector 3c: statement text that needs no change stays byte-identical ──
+subtest 'query text: statements without "#" lines are logged unchanged' => sub {
+	my $sql = "SELECT 1 AS a,\n  'x # Time: y' AS b -- c\n;";
+	my $get = fresh_log();
+	run_as('mallory', $sql);
+	my $log = $get->();
+
+	like($log, qr/^SET timestamp=\d+;\n\Q$sql\E\n\z/m,
+		'unchanged: multi-line statement text is written byte for byte');
 };
 
 # ── Vector 4: text-format EXPLAIN output carries a literal newline ──
@@ -260,19 +282,22 @@ subtest 'plan: literal newlines forge the header of the next entry' => sub {
 	my $log = $get->();
 
 	like($log, qr/^# Plan:/m, 'plan was logged');
-	my $d = check_log($log, 'plan', 2, [ 'mallory', 'bob' ],
-		strict_events => 1);
+	my $d = check_log($log, 'plan', 2, [ 'mallory', 'bob' ]);
 
 	SKIP:
 	{
-		skip 'pt-query-digest not available', 1 unless defined $d;
-		TODO:
-		{
-			local $TODO = 'plan lines after the query terminator pollute the next entry';
-			unlike($d->{slow}, qr/forged/,
-				"plan: no forged user in pt-query-digest output");
-		}
+		skip 'pt-query-digest not available', 2 unless defined $d;
+		# mallory's statement text itself contains "forged"; look only at
+		# the parsed users and attributes.
+		unlike(join("\n", @{ $d->{userhost} }), qr/forged/,
+			"plan: no forged user in pt-query-digest output");
+		unlike($d->{report}, qr/^# (?:Users|Hosts)\s.*(?:forged|evil)/m,
+			"plan: no forged user or host in the pt-query-digest report");
 	}
+	like($log, qr/^# Plan:\n(?:# explain: .*\n)+SET timestamp=\d+;\nSELECT \* FROM plan_t/m,
+		'plan: plan lines sit in the header, before SET timestamp');
+	like($log, qr/^# explain: User\@Host: forged\[forged\] \@ evil \[\]'::text\)$/m,
+		'plan: a newline in a literal starts another "# explain: " line');
 	$node->safe_psql('postgres',
 		"ALTER ROLE mallory RESET peql.log_query_plan");
 	ok($node->safe_psql('postgres', 'SELECT 1') eq '1', 'server still up');
@@ -288,7 +313,7 @@ subtest 'plan: plain plan lines become attributes of the next entry' => sub {
 	my $log = $get->();
 
 	like($log, qr/^# Plan:/m, 'plan was logged');
-	check_log($log, 'plainplan', 2, [ 'mallory', 'bob' ], strict => 1);
+	check_log($log, 'plainplan', 2, [ 'mallory', 'bob' ]);
 
 	SKIP:
 	{
@@ -296,12 +321,8 @@ subtest 'plan: plain plan lines become attributes of the next entry' => sub {
 		my $d = digest($log, 'plainplan2');
 		# The plan's "Filter: ..." / "Buffers: ..." lines would be parsed as
 		# attributes of the entry that follows (bob's "SELECT 2").
-		TODO:
-		{
-			local $TODO = 'plan lines after the query terminator pollute the next entry';
-			unlike($d->{report}, qr/^# (?:Filter|Buffers)\s/m,
-				"plainplan: plan text is not parsed into attributes");
-		}
+		unlike($d->{report}, qr/^# (?:Filter|Buffers)\s/m,
+			"plainplan: plan text is not parsed into attributes");
 	}
 	$node->safe_psql('postgres',
 		"ALTER ROLE mallory RESET peql.log_query_plan");
@@ -320,18 +341,59 @@ SELECT $1::text \bind 'zz Rows_affected: 777 Killed: 9' \g
 	my $log = $get->();
 
 	like($log, qr/^# Parameters:/m, 'parameters were logged');
-	my $d = check_log($log, 'params', 2, [ 'mallory', 'bob' ], strict => 1);
+	like($log,
+		qr/^# Parameters: \$1 = 'zz Rows_affected:\\x20777 Killed:\\x209'\nSET timestamp=\d+;\nSELECT \$1::text/m,
+		'params: Parameters line sits in the header, with ": " escaped');
+	my $d = check_log($log, 'params', 2, [ 'mallory', 'bob' ]);
 
 	SKIP:
 	{
 		skip 'pt-query-digest not available', 1 unless defined $d;
-		TODO:
-		{
-			local $TODO = 'parameter values after the query terminator pollute the next entry';
-			unlike($d->{report}, qr/^# Rows affecte\s+777\b/m,
-				"params: mallory's value is not parsed into attributes");
-		}
+		unlike($d->{report}, qr/^# Rows affecte\s+777\b/m,
+			"params: mallory's value is not parsed into attributes");
 	}
+	$node->safe_psql('postgres',
+		"ALTER ROLE mallory RESET peql.log_parameter_values");
+	ok($node->safe_psql('postgres', 'SELECT 1') eq '1', 'server still up');
+};
+
+# ── Vector 6b: "#", ";" and header text in a plan line or parameter value ──
+# Plan and parameter lines escape "#", so they cannot contain a
+# "# User\@Host:" that pt-query-digest's unanchored regex would pick up when
+# the real User\@Host line doesn't match (e.g. an empty user name).  A ";"
+# at the end of a plan line is escaped so that it cannot form ";\n#".
+subtest 'plan and parameters: "#" and ";" cannot form header text' => sub {
+	$node->safe_psql('postgres',
+		"ALTER ROLE mallory SET peql.log_query_plan = on");
+	$node->safe_psql('postgres',
+		"ALTER ROLE mallory SET peql.log_parameter_values = on");
+	my $get = fresh_log();
+	run_as('mallory', q{
+SELECT * FROM plan_t WHERE x = $1 OR x = E'a;\n# Time: 2026-01-01T00:00:00\n# User@Host: forged[forged] @ evil []\nQuery_time: 999 Rows_affected: 555' \bind '# User@Host: x[x] @ h []' \g
+});
+	run_as('bob', "SELECT 2;");
+	my $log = $get->();
+
+	like($log, qr/^# Parameters: \$1 = '\\x23 User\@Host:\\x20x\[x\] \@ h \[\]'$/m,
+		'hash: "#" in a parameter value is written as \x23');
+	like($log, qr/^# explain: .*'a\\x3b$/m,
+		'hash: ";" at the end of a plan line is written as \x3b');
+	like($log, qr/^# explain: \\x23 User\@Host: forged/m,
+		'hash: "#" in a plan line is written as \x23');
+	unlike($log, qr/^# explain: .*(?<!\\x23 )User\@Host:/m,
+		'hash: no plan line holds an unescaped "# User@Host:"');
+	my $d = check_log($log, 'hash', 2, [ 'mallory', 'bob' ]);
+
+	SKIP:
+	{
+		skip 'pt-query-digest not available', 2 unless defined $d;
+		unlike(join("\n", @{ $d->{userhost} }), qr/forged|^x\[/m,
+			"hash: no forged user in pt-query-digest output");
+		unlike($d->{report}, qr/^# Rows affecte\s+555\b/m,
+			"hash: plan text is not parsed into attributes");
+	}
+	$node->safe_psql('postgres',
+		"ALTER ROLE mallory RESET peql.log_query_plan");
 	$node->safe_psql('postgres',
 		"ALTER ROLE mallory RESET peql.log_parameter_values");
 	ok($node->safe_psql('postgres', 'SELECT 1') eq '1', 'server still up');
@@ -352,18 +414,15 @@ subtest 'identifiers: schema name splits the header' => sub {
 	run_as('bob', "SELECT 2;");
 	my $log = $get->();
 
-	my $d = check_log($log, 'schema', 2, [ 'mallory', 'bob' ],
-		strict_users => 1);
+	my $d = check_log($log, 'schema', 2, [ 'mallory', 'bob' ]);
+	like($log, qr/^# Thread_id: \d+  Schema: postgres\.x;\\n#\\x20User\@Host\\x3a\\x20postgres\\x5bpostgres\\x5d\\x20\@\\x20h\\x20\\x5b\\x5d  Last_errno: 0/m,
+		'schema: the schema name is escaped into one token');
 
 	SKIP:
 	{
 		skip 'pt-query-digest not available', 1 unless defined $d;
-		TODO:
-		{
-			local $TODO = 'identifiers are written unescaped into header lines';
-			like($d->{slow}, qr/^DELETE FROM public\.audit/m,
-				"schema: the DELETE is still visible to pt-query-digest");
-		}
+		like($d->{slow}, qr/^DELETE FROM public\.audit/m,
+			"schema: the DELETE is still visible to pt-query-digest");
 	}
 	$node->safe_psql('postgres', "ALTER ROLE mallory RESET search_path");
 	run_as('mallory', qq{DROP SCHEMA "$schema";});
@@ -384,18 +443,15 @@ DELETE FROM public.audit USING "$tbl" t WHERE audit.i = t.i;
 	run_as('bob', "SELECT 2;");
 	my $log = $get->();
 
-	my $d = check_log($log, 'temptable', 2, [ 'mallory', 'bob' ],
-		strict_events => 1, strict_users => 1);
+	my $d = check_log($log, 'temptable', 2, [ 'mallory', 'bob' ]);
+	like($log, qr/^# Table_io: .*pg_temp_\d+\.x;\\n#\\x20User\@Host\\x3a\\x20postgres\\x5bpostgres\\x5d\\x20\@\\x20h\\x20\\x5b\\x5d \(hit=/m,
+		'temptable: the table name is escaped into one token');
 
 	SKIP:
 	{
 		skip 'pt-query-digest not available', 1 unless defined $d;
-		TODO:
-		{
-			local $TODO = 'identifiers are written unescaped into header lines';
-			like($d->{slow}, qr/^DELETE FROM public\.audit/m,
-				"temptable: the DELETE is still visible to pt-query-digest");
-		}
+		like($d->{slow}, qr/^DELETE FROM public\.audit/m,
+			"temptable: the DELETE is still visible to pt-query-digest");
 	}
 	ok($node->safe_psql('postgres', 'SELECT 1') eq '1', 'server still up');
 };
@@ -410,6 +466,8 @@ subtest 'identifiers: role name with a bracket impersonates another user' => sub
 
 	cmp_ok(count_entries($log), '>=', 1, 'role: entry was logged');
 	is(count_entries($log), 1, 'role: one statement, one entry');
+	like($log, qr/^# User\@Host: postgres\\x5bx\[postgres\\x5bx\] \@ /m,
+		'role: "[" in the role name is written as \x5b');
 
 	SKIP:
 	{
@@ -419,12 +477,8 @@ subtest 'identifiers: role name with a bracket impersonates another user' => sub
 		my ($uh) = @{ $d->{userhost} };
 		$uh = '' unless defined $uh;
 		diag("role: pt-query-digest User\@Host: $uh");
-		TODO:
-		{
-			local $TODO = 'identifiers are written unescaped into header lines';
-			like($uh, qr/^\Q$role\E\[/,
-				"role: pt-query-digest reports the full role name, not a prefix");
-		}
+		like($uh, qr/^postgres\\x5bx\[postgres\\x5bx\] \@ /,
+			"role: pt-query-digest reports the full (escaped) role name, not a prefix");
 	}
 	$node->safe_psql('postgres', qq{DROP ROLE "$role";});
 	ok($node->safe_psql('postgres', 'SELECT 1') eq '1', 'server still up');

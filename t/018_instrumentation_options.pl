@@ -79,7 +79,7 @@ $query;
 ok(defined $t_total && $t_total > 0,
 	"full + plan: Seq Scan has a non-zero actual time")
   or diag($entry);
-like($entry, qr/^#\s+Buffers: shared hit=\d+/m,
+like($entry, qr/^# explain:\s+Buffers: shared hit=\d+/m,
 	"full + plan: plan shows buffer usage");
 like($entry, qr/Rows_sent: 1\s+Rows_examined: 1000$/m,
 	"full + plan: Rows_examined counts the rows the scan read");
