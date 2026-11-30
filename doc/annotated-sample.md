@@ -65,7 +65,7 @@ peql.rate_limit_auto_max_bytes       = 10485760
 # Wait_events: IO:DataFileRead=12, Client:ClientRead=3
 # Log_slow_rate_type: query  Log_slow_rate_limit: 10  Log_slow_rate_limit_always_log_duration: 5000
 # Log_slow_rate_auto_max_queries: 500  Log_slow_rate_auto_max_bytes: 10485760
-# Parameters: $1 = 'pending', $2 = '2026-01-01 00:00:00+00'
+# explain: Parameters: $1 = 'pending', $2 = '2026-01-01 00:00:00+00'
 # Plan:
 # explain: Sort  (cost=1850.23..1850.87 rows=256 width=64) (actual time=1.280..1.283 rows=256 loops=1)
 # explain:   Sort Key: o.total DESC
@@ -287,7 +287,7 @@ SELECT o.id, o.total, c.name
 ```
 
 - **SET timestamp** -- Unix epoch of the query's *start* time (not completion time). This is the standard MySQL slow log convention that pt-query-digest uses for time-window analysis.
-- **Query text** -- The full SQL statement. Parameterized queries show `$1`, `$2`, etc. as placeholders; the actual values appear in the `# Parameters:` line above when `peql.log_parameter_values` is enabled.
+- **Query text** -- The full SQL statement. Parameterized queries show `$1`, `$2`, etc. as placeholders; the actual values appear in the `# explain: Parameters:` line above when `peql.log_parameter_values` is enabled.
 
 Statement text is written as is, except that a line starting with `#`, or one a slow-log parser would read as a `use`, `SET timestamp` or server banner line, gets one leading space, so it can't be read as a header line or change the entry's database (see [Output Format](output-format.md#escaping-of-user-controlled-text)).
 
@@ -296,12 +296,14 @@ These lines appear at **all** verbosity levels.
 ### Bind Parameter Values
 
 ```
-# Parameters: $1 = 'pending', $2 = '2026-01-01 00:00:00+00'
+# explain: Parameters: $1 = 'pending', $2 = '2026-01-01 00:00:00+00'
 ```
 
-The actual values bound to the query's parameter placeholders. Values are single-quoted, with internal single quotes escaped as `''`, control characters escaped (`\n`, `\r`, `\t`, `\xNN`), `\` as `\\`, `#` as `\x23`, and a space right after `:` as `\x20`, so a value always stays on one line and can't look like a header field. `NULL` values are shown unquoted.
+The actual values bound to the query's parameter placeholders, all on one line. Values are single-quoted, with internal single quotes escaped as `''`, control characters escaped (`\n`, `\r`, `\t`, `\xNN`), `\` as `\\` and `#` as `\x23`, so a value always stays on one line. Spaces and `:` are kept, so timestamps and JSON stay readable. `NULL` values are shown unquoted.
 
-This line is part of the header: it comes after the other `#` lines and before `SET timestamp=` and the statement.
+The line starts with `# explain: `, like the plan lines, so that slow-log parsers skip it: pmm-agent and go-mysql drop `# explain:` lines and pt-query-digest ignores them. pmm-agent would otherwise read each word of a value as a metric of the entry. Earlier versions wrote this line as `# Parameters: ...`.
+
+This line is part of the header: it comes after the other `#` lines and before `# Plan:`, `SET timestamp=` and the statement.
 
 Requires: **`peql.log_parameter_values = on`**.
 
@@ -317,7 +319,7 @@ Requires: **`peql.log_parameter_values = on`**.
 # explain:         ...
 ```
 
-The full `EXPLAIN ANALYZE` output from the just-completed execution. It is part of the header, after `# Parameters:` and before `SET timestamp=`. Every plan line is prefixed with `# explain: ` (the prefix MariaDB uses for EXPLAIN in its slow log), which pt-query-digest ignores and pmm-agent skips, so the plan never becomes event attributes. In plan lines `#` is written as `\x23` and a `;` at the end of a line as `\x3b`. The plan includes:
+The full `EXPLAIN ANALYZE` output from the just-completed execution. It is part of the header, after the `# explain: Parameters:` line and before `SET timestamp=`. Every plan line is prefixed with `# explain: ` (the prefix MariaDB uses for EXPLAIN in its slow log), which pt-query-digest ignores and pmm-agent skips, so the plan never becomes event attributes. In plan lines `#` is written as `\x23` and a `;` at the end of a line as `\x3b`. The plan includes:
 
 - **Actual rows and timing** per node (`es->analyze = true`, `es->timing = true`).
 - **Buffer counts** per node when verbosity is `full` (`es->buffers = true`).

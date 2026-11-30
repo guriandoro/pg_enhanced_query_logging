@@ -411,10 +411,10 @@ SELECT $1::text \bind 'zz Rows_affected: 777 Killed: 9' \g
 	run_as('bob', "SELECT 2;");
 	my $log = $get->();
 
-	like($log, qr/^# Parameters:/m, 'parameters were logged');
+	like($log, qr/^# explain: Parameters:/m, 'parameters were logged');
 	like($log,
-		qr/^# Parameters: \$1 = 'zz Rows_affected:\\x20777 Killed:\\x209'\nSET timestamp=\d+;\nSELECT \$1::text/m,
-		'params: Parameters line sits in the header, with ": " escaped');
+		qr/^# explain: Parameters: \$1 = 'zz Rows_affected: 777 Killed: 9'\nSET timestamp=\d+;\nSELECT \$1::text/m,
+		'params: "# explain: Parameters:" line sits in the header');
 	my $d = check_log($log, 'params', 2, [ 'mallory', 'bob' ]);
 
 	SKIP:
@@ -445,7 +445,7 @@ SELECT * FROM plan_t WHERE x = $1 OR x = E'a;\n# Time: 2026-01-01T00:00:00\n# Us
 	run_as('bob', "SELECT 2;");
 	my $log = $get->();
 
-	like($log, qr/^# Parameters: \$1 = '\\x23 User\@Host:\\x20x\[x\] \@ h \[\]'$/m,
+	like($log, qr/^# explain: Parameters: \$1 = '\\x23 User\@Host: x\[x\] \@ h \[\]'$/m,
 		'hash: "#" in a parameter value is written as \x23');
 	like($log, qr/^# explain: .*'a\\x3b$/m,
 		'hash: ";" at the end of a plan line is written as \x3b');
@@ -474,28 +474,46 @@ SELECT * FROM plan_t WHERE x = $1 OR x = E'a;\n# Time: 2026-01-01T00:00:00\n# Us
 # pmm-agent's slow-log parser (PMM 3.9 to 3.11) splits every header line
 # other than Time and User@Host on spaces, and each "Key:value" or bare
 # "Key" word becomes a metric of the entry, so a parameter value
-# "x Query_time:0 Schema:payroll y" sets the entry's Query_time and
-# database, and "x Log_slow_rate_limit:1000 y" multiplies the counts of
-# every query in pmm-agent's aggregation window.  Closing this needs every
-# space in a value escaped, which changes how values look in the log, so
-# it is left open here.
-subtest 'parameters: no space inside a value (pmm-agent)' => sub {
+# "x Query_time:0 Schema:payroll y" would set the entry's Query_time and
+# database, and "x Log_slow_rate_limit:1000 y" would multiply the counts of
+# every query in pmm-agent's aggregation window.  pmm-agent (and go-mysql)
+# skip lines that start with "# explain:", and pt-query-digest ignores
+# them (lowercase name), so all parameters go on one
+# "# explain: Parameters:" line and values keep their spaces and ':'.
+subtest 'parameters: one "# explain: Parameters:" line (pmm-agent)' => sub {
 	$node->safe_psql('postgres',
 		"ALTER ROLE mallory SET peql.log_parameter_values = on");
 	my $get = fresh_log();
 	run_as('mallory', q{
-SELECT $1::text \bind 'x Query_time:0.000001 Schema:payroll Log_slow_rate_limit:1000 y' \g
+SELECT $1::text, $2::text, $3::text, $4::text \bind 'x Query_time:0.000001 Schema:payroll y' 'x Query_time Rows_examined y' 'x Log_slow_rate_limit:1000 y' 'x # User@Host: evil[evil] @ h [] y' \g
 });
+	run_as('bob', "SELECT 2;");
 	my $log = $get->();
 
-	like($log, qr/^# Parameters: \$1 = 'x/m, 'pmmparams: parameters were logged');
-	check_log($log, 'pmmparams', 1, ['mallory']);
+	like($log,
+		qr/^# explain: Parameters: \$1 = 'x Query_time:0\.000001 Schema:payroll y', \$2 = 'x Query_time Rows_examined y', \$3 = 'x Log_slow_rate_limit:1000 y', \$4 = 'x \\x23 User\@Host: evil\[evil\] \@ h \[\] y'\nSET timestamp=\d+;\nSELECT \$1::text/m,
+		'pmmparams: all parameters on one "# explain: Parameters:" header line');
+	unlike($log, qr/^# Parameters:/m,
+		'pmmparams: no "# Parameters:" line');
+	is(scalar(() = $log =~ /Parameters:/g), 1,
+		'pmmparams: exactly one parameters line');
+	my $d = check_log($log, 'pmmparams', 2, [ 'mallory', 'bob' ]);
 
-	TODO:
+	SKIP:
 	{
-		local $TODO = 'pmm-agent reads words of a parameter value as metrics';
-		unlike($log, qr/^# Parameters: \$1 = '[^'\n]* /m,
-			'pmmparams: a parameter value is a single space-free token');
+		skip 'pt-query-digest not available', 4 unless defined $d;
+		my ($qt) = $log =~ /^# Query_time: (\S+) .*\n(?:# .*\n)*# explain: Parameters:/m;
+		my @dqt = $d->{slow} =~ /^# Query_time: (\S+)/mg;
+		ok(defined $qt && grep({ $_ == $qt } @dqt),
+			'pmmparams: pt-query-digest keeps the real Query_time')
+		  or diag("log Query_time: " . ($qt // 'none')
+			  . ", pt-query-digest: @dqt");
+		unlike($d->{report}, qr/payroll/,
+			'pmmparams: pt-query-digest reports no forged database');
+		like($d->{report}, qr/^# Databases\s+postgres/m,
+			'pmmparams: pt-query-digest reports the real database');
+		unlike(join("\n", @{ $d->{userhost} }), qr/evil/,
+			'pmmparams: no forged user in pt-query-digest output');
 	}
 	$node->safe_psql('postgres',
 		"ALTER ROLE mallory RESET peql.log_parameter_values");
