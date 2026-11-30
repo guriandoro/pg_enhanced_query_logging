@@ -59,8 +59,9 @@ When `peql.rate_limit > 1`, each log entry includes `Log_slow_rate_type`, `Log_s
 written in the entry's header, before `SET timestamp=` and the statement.
 pt-query-digest ignores the `# explain: ` lines, the same way it ignores
 MariaDB's EXPLAIN lines, so a plan never turns into event attributes. The
-`# Parameters:` line shows up as a `Parameters` string attribute on its own
-event.
+`# Parameters:` line shows up as a `Parameters` attribute on its own event;
+pt-query-digest keeps only its first token (for example `$1`), so read the
+values from the log itself.
 
 > **Changed in this version.** Earlier versions wrote these lines *after*
 > the statement. pt-query-digest then read them as the start of the next
@@ -84,3 +85,19 @@ pt-query-digest --type slowlog --filter '$event->{user} eq "postgres\\x5bx"' /pa
 
 See [Output Format](output-format.md#escaping-of-user-controlled-text) for
 all the rules.
+
+## Tested Parsers
+
+The log format, including the escaping and the header position of
+`# Parameters:` and `# Plan:`, was checked with:
+
+- pt-query-digest 3.7.1 (`--type slowlog`).
+- The slow-log parser that PMM 3.9 to 3.11 use for Query Analytics
+  (`github.com/percona/go-mysql/log/slow`, version
+  `v0.0.0-20260721111653-2a02c0e64767`). It skips `# explain: ` lines.
+
+Both report one event per entry, with the right user, query and
+`Query_time`, `Lock_time`, `Rows_sent`, `Rows_examined` and `Rows_affected`,
+at every `peql.log_verbosity`, with and without parameters and plans. A
+client host name from reverse DNS (`log_hostname = on`) that contains `[`,
+`]` or `#` is reported as is and doesn't change the parsed user or host.
