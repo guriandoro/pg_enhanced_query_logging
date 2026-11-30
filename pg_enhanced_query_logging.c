@@ -1763,7 +1763,8 @@ peql_resolve_log_path(char *result, size_t resultsize)
  *   - Full_scan: any SeqScan node present
  *   - Filesort / Filesort_on_disk: Sort nodes, and whether they spilled
  *   - Temp_table / Temp_table_on_disk: Material nodes with disk spill
- *   - Rows_examined: sum of ntuples across all scan nodes
+ *   - Rows_examined: rows read by scan nodes, including rows each scan
+ *     rejected with its own quals (see below)
  *
  * The walker uses planstate_tree_walker so it visits every node in the
  * tree, including subplans and append children.
@@ -1779,10 +1780,29 @@ peql_plan_walker(PlanState *planstate, void *context)
 
 	/*
 	 * Accumulate rows only from scan (leaf) nodes that read from storage,
-	 * matching MySQL's Rows_examined semantics.  We read tuplecount (the
-	 * running counter) + ntuples (already-finalised loops) because
-	 * InstrEndLoop has not been called on per-node instrumentation at the
-	 * point we walk the tree -- only queryDesc->totaltime gets finalised.
+	 * matching MySQL's Rows_examined semantics: every row a scan read,
+	 * whether it then passed the scan's quals or not.
+	 *
+	 * Rows the scan returned: tuplecount (the running counter) + ntuples
+	 * (already-finalised loops), because InstrEndLoop has not been called
+	 * on per-node instrumentation at the point we walk the tree -- only
+	 * queryDesc->totaltime gets finalised.
+	 *
+	 * Rows the scan read and then rejected: nfiltered1 (the scan's qual,
+	 * "Rows Removed by Filter") + nfiltered2 (index or bitmap recheck,
+	 * "Rows Removed by Index Recheck").  Both are cumulative across loops
+	 * (InstrEndLoop does not reset them) and are counted whenever the node
+	 * has an Instrumentation struct, so INSTRUMENT_ROWS is enough.  For
+	 * parallel plans, core adds each worker's counters, including
+	 * nfiltered1/2, into the leader's nodes when the Gather shuts down,
+	 * before ExecutorEnd runs.
+	 *
+	 * Only scan nodes are counted, so nothing is counted twice: the rows a
+	 * join or upper node sees were already counted at the scan that read
+	 * them.  On join nodes nfiltered1/2 are rows removed by the join qual
+	 * or other quals, not rows read from a table, so they are ignored.
+	 * BitmapIndexScan children are not counted either: their output is a
+	 * bitmap, and the heap rows are counted at the BitmapHeapScan.
 	 */
 	switch (nodeTag(planstate))
 	{
@@ -1800,7 +1820,9 @@ peql_plan_walker(PlanState *planstate, void *context)
 			if (planstate->instrument)
 			{
 				m->rows_examined += planstate->instrument->ntuples
-								  + planstate->instrument->tuplecount;
+								  + planstate->instrument->tuplecount
+								  + planstate->instrument->nfiltered1
+								  + planstate->instrument->nfiltered2;
 
 				/* Collect per-table I/O when EState is available. */
 				if (m->estate)

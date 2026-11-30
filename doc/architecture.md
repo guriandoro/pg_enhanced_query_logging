@@ -80,4 +80,4 @@ At `full` verbosity, the extension walks the executed plan tree using `planstate
 - **Filesort_on_disk**: Sort node that spilled to disk (via `TuplesortInstrumentation`)
 - **Temp_table**: Any `Material` node present
 - **Temp_table_on_disk**: Temp blocks written > 0
-- **Rows_examined**: Sum of `ntuples` across all scan nodes (more accurate than `Rows_sent`)
+- **Rows_examined**: Rows read by scan nodes (sequential, index, index-only, bitmap heap, TID, sample, foreign and custom scans). For each scan it adds the rows the scan returned (`ntuples` + `tuplecount`) and the rows it read and then rejected with its own quals (`nfiltered1`, "Rows Removed by Filter", and `nfiltered2`, "Rows Removed by Index Recheck"), like MySQL's `Rows_examined`. Join and other upper nodes are not counted, so a row is counted once, at the scan that read it; rows removed by a join filter are not added again. For parallel plans, PostgreSQL adds the workers' counters into the leader's nodes, so the total covers the whole query.
