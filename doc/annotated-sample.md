@@ -58,7 +58,7 @@ peql.rate_limit_auto_max_bytes       = 10485760
 # Shared_blk_read_time: 0.024310  Shared_blk_write_time: 0.000000
 # WAL_records: 0  WAL_bytes: 0  WAL_fpi: 0
 # Plan_time: 0.003210
-# Full_scan: Yes  Temp_table: No  Temp_table_on_disk: Yes  Filesort: Yes  Filesort_on_disk: No
+# Full_scan: Yes  Tmp_table: No  Tmp_table_on_disk: Yes  Filesort: Yes  Filesort_on_disk: No
 # Table_io: public.orders (hit=3800 read=280), public.customers (hit=296 read=32)
 # JIT_functions: 4  JIT_generation_time: 0.001250  JIT_inlining_time: 0.000830  JIT_optimization_time: 0.002410  JIT_emission_time: 0.003100
 # Mem_allocated: 2097152
@@ -184,14 +184,14 @@ Requires: **`peql.log_verbosity = 'full'`** and **`peql.track_planning = on`**.
 ### Plan Quality Indicators
 
 ```
-# Full_scan: Yes  Temp_table: No  Temp_table_on_disk: Yes  Filesort: Yes  Filesort_on_disk: No
+# Full_scan: Yes  Tmp_table: No  Tmp_table_on_disk: Yes  Filesort: Yes  Filesort_on_disk: No
 ```
 
 Boolean flags derived by walking the executed plan tree:
 
 - **Full_scan** -- A `SeqScan` node was present (the query did a sequential/full table scan).
-- **Temp_table** -- A `Material` node was present (intermediate results were materialized).
-- **Temp_table_on_disk** -- Temp blocks were written to disk (`temp_blks_written > 0`).
+- **Tmp_table** -- A `Material` node was present (intermediate results were materialized).
+- **Tmp_table_on_disk** -- Temp blocks were written to disk (`temp_blks_written > 0`).
 - **Filesort** -- A `Sort` node was present.
 - **Filesort_on_disk** -- The sort spilled to disk (checked via `TuplesortInstrumentation`).
 

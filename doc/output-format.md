@@ -50,7 +50,7 @@ Adds buffer, WAL, JIT, plan quality, and memory metrics:
 # Shared_blk_read_time: 0.001234  Shared_blk_write_time: 0.000000
 # WAL_records: 0  WAL_bytes: 0  WAL_fpi: 0
 # Plan_time: 0.002100
-# Full_scan: Yes  Temp_table: No  Temp_table_on_disk: No  Filesort: No  Filesort_on_disk: No
+# Full_scan: Yes  Tmp_table: No  Tmp_table_on_disk: No  Filesort: No  Filesort_on_disk: No
 # Mem_allocated: 32768
 SET timestamp=1772147400;
 SELECT * FROM orders WHERE status = 'pending';
@@ -90,6 +90,14 @@ SELECT * FROM orders WHERE status = $1 OR note = $2;
 > that read the old layout (for example, ones that look for the plan after
 > the query text, or that strip a leading `# ` from plan lines) must be
 > updated.
+>
+> The temp-table flags on the `# Full_scan:` line are now named
+> `Tmp_table` and `Tmp_table_on_disk`, as in the Percona Server slow log,
+> so that PMM Query Analytics shows them and pt-query-digest `--history`
+> stores them in its `Tmp_table_cnt`/`Tmp_table_sum` columns. Earlier versions
+> wrote `Temp_table` and `Temp_table_on_disk`; those names are not written
+> any more. Values (`Yes`/`No`) and their meaning are unchanged. Filters
+> and scripts that match the old names must be updated.
 
 ## Escaping of User-Controlled Text
 
@@ -142,8 +150,8 @@ Ordinary names (lowercase letters, digits, `_`) are never changed.
 | `WAL_fpi` | `WalUsage` | full | Full-page images written |
 | `Plan_time` | Planner hook | full | Planning time in seconds (requires `peql.track_planning`). Shown only when the statement was planned for this execution; an execution that reuses a cached plan (prepared statements, plans cached by PL/pgSQL) has no planning and no `Plan_time` line |
 | `Full_scan` | Plan tree (SeqScan) | full | Whether the query performed a sequential scan |
-| `Temp_table` | Plan tree (Material) | full | Whether a materialization node was used |
-| `Temp_table_on_disk` | `temp_blks_written > 0` | full | Whether temp data spilled to disk |
+| `Tmp_table` | Plan tree (Material) | full | Whether a materialization node was used |
+| `Tmp_table_on_disk` | `temp_blks_written > 0` | full | Whether temp data spilled to disk |
 | `Filesort` | Plan tree (Sort) | full | Whether a sort operation was performed |
 | `Filesort_on_disk` | Tuplesort stats | full | Whether the sort spilled to disk |
 | `Table_io` | Per-node `BufferUsage` | full | Per-table I/O attribution showing buffer hits and reads for the top 5 tables |

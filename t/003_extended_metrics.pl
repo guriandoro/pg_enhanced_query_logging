@@ -75,8 +75,13 @@ like($content, qr/^# Local_blks_hit: \d+\s+Local_blks_read: \d+/m,
 	"full: local buffer metrics present");
 like($content, qr/^# Temp_blks_read: \d+\s+Temp_blks_written: \d+/m,
 	"full: temp buffer metrics present");
-like($content, qr/^# Full_scan: (?:Yes|No)\s+Temp_table: (?:Yes|No)/m,
+# Same names and order as Percona Server's slow log, which PMM QAN and
+# pt-query-digest map (Tmp_table, not Temp_table).
+like($content,
+	qr/^# Full_scan: (?:Yes|No)  Tmp_table: (?:Yes|No)  Tmp_table_on_disk: (?:Yes|No)  Filesort: (?:Yes|No)  Filesort_on_disk: (?:Yes|No)$/m,
 	"full: plan quality booleans present");
+unlike($content, qr/Temp_table/,
+	"full: old Temp_table names are not written");
 
 # ── Test 4: WAL metrics appear when track_wal is on ──
 like($content, qr/^# WAL_records: \d+\s+WAL_bytes: \d+\s+WAL_fpi: \d+/m,

@@ -335,7 +335,7 @@ typedef struct PeqlTableIO
 
 /*
  * Context passed through the plan-tree walker to collect plan quality
- * indicators (Full_scan, Filesort, Temp_table) and accurate Rows_examined.
+ * indicators (Full_scan, Filesort, Tmp_table) and accurate Rows_examined.
  */
 typedef struct PeqlPlanMetrics
 {
@@ -1954,7 +1954,7 @@ peql_resolve_log_path(char *result, size_t resultsize)
  * Walks the executed plan tree to extract plan quality indicators:
  *   - Full_scan: any SeqScan node present
  *   - Filesort / Filesort_on_disk: Sort nodes, and whether they spilled
- *   - Temp_table / Temp_table_on_disk: Material nodes with disk spill
+ *   - Tmp_table / Tmp_table_on_disk: Material nodes with disk spill
  *   - Rows_examined: rows read by scan nodes, including rows each scan
  *     rejected with its own quals (see below)
  *
@@ -2076,7 +2076,7 @@ peql_plan_walker(PlanState *planstate, void *context)
 	if (IsA(planstate, MaterialState) || IsA(planstate, CteScanState))
 	{
 		m->has_temp_table = true;
-		/* Temp_table_on_disk is inferred from temp_blks_written > 0. */
+		/* Tmp_table_on_disk is inferred from temp_blks_written > 0. */
 	}
 
 	return planstate_tree_walker(planstate, peql_plan_walker, context);
@@ -2571,13 +2571,19 @@ peql_format_entry(StringInfo buf, QueryDesc *queryDesc, double duration_ms)
 							 peql_current_plan_time_ms / 1000.0);
 		}
 
-		/* ---- Plan quality indicators ---- */
+		/*
+		 * ---- Plan quality indicators ----
+		 *
+		 * Names and order follow Percona Server's slow log (Full_scan,
+		 * Tmp_table, Tmp_table_on_disk, Filesort, Filesort_on_disk), so
+		 * that PMM QAN and pt-query-digest map them to their metrics.
+		 */
 		if (have_plan_metrics)
 		{
 			appendStringInfo(buf,
 							 "# Full_scan: %s"
-							 "  Temp_table: %s"
-							 "  Temp_table_on_disk: %s"
+							 "  Tmp_table: %s"
+							 "  Tmp_table_on_disk: %s"
 							 "  Filesort: %s"
 							 "  Filesort_on_disk: %s\n",
 							 plan_metrics.has_seqscan ? "Yes" : "No",
