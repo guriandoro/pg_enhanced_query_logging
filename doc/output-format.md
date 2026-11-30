@@ -69,7 +69,7 @@ SELECT * FROM orders WHERE status = 'pending';
 | `Query_time` | `Instrumentation.total` | all | Total execution time in seconds |
 | `Lock_time` | -- | all | Reserved (always 0; PostgreSQL doesn't expose per-query lock wait time the same way MySQL does) |
 | `Rows_sent` | `es_processed` (SELECT) | all | Rows returned to the client |
-| `Rows_examined` | Plan tree ntuples sum | all | Rows scanned across all plan nodes |
+| `Rows_examined` | Scan-node `ntuples` + `nfiltered1` + `nfiltered2` | all | Rows read by scan nodes, including rows the scan's own filter or recheck rejected (full verbosity; falls back to `Rows_sent` below it) |
 | `Rows_affected` | `es_processed` (DML, Data Manipulation Language) | standard+ | Rows modified by INSERT/UPDATE/DELETE |
 | `Shared_blks_hit` | `BufferUsage` | full | Shared buffer hits |
 | `Shared_blks_read` | `BufferUsage` | full | Shared blocks read from disk |

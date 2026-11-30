@@ -173,7 +173,7 @@ Eighteen Perl TAP tests in `t/` verify actual log output using `PostgreSQL::Test
 | `013_parallel_workers` | Parallel queries are logged once, by the leader, with complete row and buffer counts |
 | `014_nested_state` | Outer query's Query_id, Plan_time and wait events around nested statements (known bugs, TODO) |
 | `015_query_id_cached_plans` | Query_id and Plan_time on cached-plan executions and after errors (known bugs, TODO; extended-protocol parts need psql 18) |
-| `016_rows_examined` | Rows_examined counts rows removed by filters (known bug, TODO) |
+| `016_rows_examined` | Rows_examined counts rows removed by scan filters (seq, index, parallel), but not join-filter rows |
 | `017_log_forging` | Entries forged through query text, plans, parameters and identifiers, checked with pt-query-digest if available (known bugs, TODO) |
 | `018_instrumentation_options` | Fields fed by per-node instrumentation (Rows_examined, buffers, plan timing) are still populated at each verbosity level, with and without `peql.log_query_plan` |
 
